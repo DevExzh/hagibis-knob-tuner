@@ -1,11 +1,11 @@
-use crate::application::ActiveApplication;
-use crate::config::{
+use anyhow::{Result, anyhow};
+use eframe::egui;
+use hagibis_core::application::ActiveApplication;
+use hagibis_core::config::{
     Action, ApplicationProfile, Bindings, Config, Direction, RotationRule, SpeedBand,
     TmuxDirection, TmuxOperation, config_path,
 };
-use crate::runtime::{Driver, RuntimeEvent};
-use anyhow::{Result, anyhow};
-use eframe::egui;
+use hagibis_core::runtime::{Driver, RuntimeEvent};
 use std::collections::VecDeque;
 use std::time::Duration;
 
@@ -203,9 +203,13 @@ impl SettingsApp {
 }
 
 impl eframe::App for SettingsApp {
-    fn update(&mut self, context: &egui::Context, _frame: &mut eframe::Frame) {
+    fn logic(&mut self, context: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_events();
-        egui::TopBottomPanel::top("header").show(context, |ui| {
+        context.request_repaint_after(Duration::from_millis(250));
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        egui::Panel::top("header").show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.heading("HAGiBiS Knob Tuner");
                 ui.separator();
@@ -226,7 +230,7 @@ impl eframe::App for SettingsApp {
                 }
             });
         });
-        egui::TopBottomPanel::bottom("log").show(context, |ui| {
+        egui::Panel::bottom("log").show(ui, |ui| {
             if let Some(error) = &self.error {
                 ui.colored_label(egui::Color32::LIGHT_RED, error);
             }
@@ -238,7 +242,7 @@ impl eframe::App for SettingsApp {
                 ui.small(format!("Settings: {}", path.display()));
             }
         });
-        egui::CentralPanel::default().show(context, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 self.application_summary(ui);
                 ui.separator();
@@ -269,7 +273,6 @@ impl eframe::App for SettingsApp {
                 ui.small("These gestures work during custom mode. No direct software LED command has been verified.");
             });
         });
-        context.request_repaint_after(Duration::from_millis(250));
     }
 }
 

@@ -1,9 +1,9 @@
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use hagibis::config::{Config, config_path};
-use hagibis::device::{Controller, HidApi, PRODUCT_ID, VENDOR_ID, matching_devices};
-use hagibis::protocol::{Report, ZONE_COUNT};
-use hagibis::runtime::{Driver, RuntimeEvent};
+use hagibis_core::config::{Config, config_path};
+use hagibis_core::device::{Controller, HidApi, PRODUCT_ID, VENDOR_ID, matching_devices};
+use hagibis_core::protocol::{Report, ZONE_COUNT};
+use hagibis_core::runtime::{Driver, RuntimeEvent};
 use std::io::Write;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -48,7 +48,7 @@ enum Command {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let Some(command) = cli.command else {
-        return hagibis::ui::run(Config::load()?);
+        return hagibis_ui::run(Config::load()?);
     };
     if matches!(command, Command::CheckConfig) {
         let config = Config::load()?;
@@ -110,7 +110,7 @@ fn main() -> Result<()> {
                 }
             }
         }
-        Command::CurrentApp => match hagibis::application::current() {
+        Command::CurrentApp => match hagibis_core::application::current() {
             Some(application) => {
                 println!("process_id={}", application.process_id);
                 println!("name={}", application.name);
@@ -180,8 +180,8 @@ fn print_line(line: &str) -> Result<()> {
 }
 
 fn self_check() -> Result<()> {
-    use hagibis::config::{Action, Direction, RotationRule, SpeedBand};
-    use hagibis::mapping::{Control, InputEvent, Mapper};
+    use hagibis_core::config::{Action, Direction, RotationRule, SpeedBand};
+    use hagibis_core::mapping::{Control, InputEvent, Mapper};
 
     let mut plaintext = [0_u8; 64];
     plaintext[..4].copy_from_slice(&[1, 4, 0x0b, 1]);
@@ -249,8 +249,8 @@ fn self_check() -> Result<()> {
     anyhow::ensure!(matches!(accelerated.action, Action::VolumeUp) && accelerated.repetitions == 5);
     println!("mapping: held-key chord and slow/fast behavior match");
 
-    use hagibis::application::ActiveApplication;
-    use hagibis::config::{ApplicationProfile, TmuxDirection, TmuxOperation};
+    use hagibis_core::application::ActiveApplication;
+    use hagibis_core::config::{ApplicationProfile, TmuxDirection, TmuxOperation};
     config.profiles.push(ApplicationProfile::ghostty_tmux());
     let serialized = toml::to_string_pretty(&config)?;
     let restored: Config = toml::from_str(&serialized)?;
@@ -291,7 +291,7 @@ fn monitor_applications(seconds: u64) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(seconds);
     let mut previous = None;
     while Instant::now() < deadline {
-        let current = hagibis::application::current();
+        let current = hagibis_core::application::current();
         if current != previous {
             match &current {
                 Some(application) => print_line(&format!(

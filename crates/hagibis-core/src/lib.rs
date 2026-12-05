@@ -6,4 +6,3 @@ pub mod mapping;
 pub mod output;
 pub mod protocol;
 pub mod runtime;
-pub mod ui;
