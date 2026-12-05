@@ -31,6 +31,7 @@ pub fn run(config: Config) -> Result<()> {
                 logs: VecDeque::new(),
                 error: None,
                 selected_profile: None,
+                selected_control: 0,
                 active_application: None,
                 led_effect,
                 led_effect_input: led_effect.filter(|effect| *effect <= 8).unwrap_or(0),
@@ -48,6 +49,7 @@ struct SettingsApp {
     logs: VecDeque<String>,
     error: Option<String>,
     selected_profile: Option<usize>,
+    selected_control: usize,
     active_application: Option<ActiveApplication>,
     led_effect: Option<u8>,
     led_effect_input: u8,
@@ -295,9 +297,15 @@ impl eframe::App for SettingsApp {
                         ui,
                         &mut self.config.profiles[index].bindings,
                         format!("profile-{index}"),
+                        &mut self.selected_control,
                     );
                 } else {
-                    bindings_editor(ui, &mut self.config.bindings, "global".into());
+                    bindings_editor(
+                        ui,
+                        &mut self.config.bindings,
+                        "global".into(),
+                        &mut self.selected_control,
+                    );
                 }
                 ui.separator();
                 ui.heading("LED");
@@ -415,29 +423,121 @@ fn profile_editor(
     });
 }
 
-fn bindings_editor(ui: &mut egui::Ui, bindings: &mut Bindings, prefix: String) {
-    ui.heading("Keys and knob");
-    for (index, label) in [
-        "Key 1 (top-left)",
-        "Key 2 (bottom-left)",
-        "Key 3 (bottom-right)",
-        "Key 4 (top-right)",
-    ]
-    .iter()
-    .enumerate()
-    {
-        ui.group(|ui| {
-            ui.label(*label);
-            action_editor(
-                ui,
-                &mut bindings.keys[index],
-                format!("{prefix}-key-{index}"),
-            );
-        });
+fn selected_control_name(control: usize) -> &'static str {
+    match control {
+        0 => "Top-left key",
+        1 => "Bottom-left key",
+        2 => "Bottom-right key",
+        3 => "Top-right key",
+        _ => "Knob press",
     }
-    ui.group(|ui| {
-        ui.label("Knob press");
-        action_editor(ui, &mut bindings.knob_press, format!("{prefix}-knob-press"));
+}
+
+fn device_control_selector(ui: &mut egui::Ui, selected: &mut usize) {
+    let (response, painter) = ui.allocate_painter(egui::Vec2::splat(236.0), egui::Sense::click());
+    let rect = response.rect;
+    let center = rect.center();
+    let gap = egui::Vec2::splat(2.0);
+    let key_rects = [
+        egui::Rect::from_min_max(rect.min, center - gap),
+        egui::Rect::from_min_max(
+            egui::pos2(rect.left(), center.y + gap.y),
+            egui::pos2(center.x - gap.x, rect.bottom()),
+        ),
+        egui::Rect::from_min_max(center + gap, rect.max),
+        egui::Rect::from_min_max(
+            egui::pos2(center.x + gap.x, rect.top()),
+            egui::pos2(rect.right(), center.y - gap.y),
+        ),
+    ];
+    let control_at = |point: egui::Pos2| {
+        if point.distance(center) <= 64.0 {
+            Some(4)
+        } else {
+            key_rects.iter().position(|rect| rect.contains(point))
+        }
+    };
+    let hovered = response.hover_pos().and_then(control_at);
+    if response.clicked()
+        && let Some(control) = response.interact_pointer_pos().and_then(control_at)
+    {
+        *selected = control;
+    }
+    let accent = egui::Color32::from_rgb(46, 128, 150);
+    for (index, key_rect) in key_rects.into_iter().enumerate() {
+        let is_selected = *selected == index;
+        let fill = if is_selected {
+            accent
+        } else if hovered == Some(index) {
+            egui::Color32::from_gray(76)
+        } else {
+            egui::Color32::from_gray(54)
+        };
+        painter.rect_filled(key_rect, 10.0, fill);
+        if is_selected {
+            painter.rect_stroke(
+                key_rect,
+                10.0,
+                egui::Stroke::new(2.0, egui::Color32::from_rgb(100, 220, 235)),
+                egui::StrokeKind::Outside,
+            );
+        }
+        painter.text(
+            key_rect.center(),
+            egui::Align2::CENTER_CENTER,
+            (index + 1).to_string(),
+            egui::FontId::proportional(20.0),
+            egui::Color32::WHITE,
+        );
+    }
+    painter.circle_filled(center, 80.0, egui::Color32::from_gray(20));
+    painter.circle_filled(
+        center,
+        64.0,
+        if *selected == 4 {
+            accent
+        } else if hovered == Some(4) {
+            egui::Color32::from_gray(82)
+        } else {
+            egui::Color32::from_gray(66)
+        },
+    );
+    painter.text(
+        center,
+        egui::Align2::CENTER_CENTER,
+        "PRESS",
+        egui::FontId::proportional(13.0),
+        egui::Color32::WHITE,
+    );
+    if let Some(control) = hovered {
+        response.on_hover_text(selected_control_name(control));
+    }
+}
+
+fn bindings_editor(
+    ui: &mut egui::Ui,
+    bindings: &mut Bindings,
+    prefix: String,
+    selected_control: &mut usize,
+) {
+    ui.heading("Keys and knob");
+    ui.horizontal(|ui| {
+        device_control_selector(ui, selected_control);
+        ui.add_space(18.0);
+        ui.vertical(|ui| {
+            *selected_control = (*selected_control).min(4);
+            ui.label(format!(
+                "{} action",
+                selected_control_name(*selected_control)
+            ));
+            let action = if *selected_control == 4 {
+                &mut bindings.knob_press
+            } else {
+                &mut bindings.keys[*selected_control]
+            };
+            action_editor(ui, action, format!("{prefix}-control-{selected_control}"));
+            ui.small("Click a device key or the center knob to edit its action.");
+        });
     });
     ui.separator();
     ui.heading("Rotation");
