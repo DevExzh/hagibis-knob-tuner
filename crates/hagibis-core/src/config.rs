@@ -15,6 +15,7 @@ pub struct Config {
     #[serde(flatten)]
     pub bindings: Bindings,
     pub profiles: Vec<ApplicationProfile>,
+    pub devices: Vec<DeviceProfile>,
 }
 
 impl Default for Config {
@@ -24,6 +25,7 @@ impl Default for Config {
             language: None,
             bindings: Bindings::default(),
             profiles: Vec::new(),
+            devices: Vec::new(),
         }
     }
 }
@@ -65,13 +67,60 @@ impl Config {
         for profile in &self.profiles {
             profile.validate()?;
         }
+        let mut identifiers = std::collections::HashSet::new();
+        for device in &self.devices {
+            ensure!(!device.id.trim().is_empty(), "device ID cannot be empty");
+            ensure!(
+                !device.name.trim().is_empty(),
+                "device name cannot be empty"
+            );
+            ensure!(
+                identifiers.insert(device.id.to_lowercase()),
+                "duplicate device ID"
+            );
+            device.bindings.validate()?;
+            for profile in &device.profiles {
+                profile.validate()?;
+            }
+        }
         Ok(())
     }
 
+    pub fn configure_device(
+        &mut self,
+        connected: &crate::device::ConnectedDevice,
+    ) -> &mut DeviceProfile {
+        let index = self
+            .devices
+            .iter()
+            .position(|device| device.id == connected.id)
+            .unwrap_or_else(|| {
+                self.devices.push(DeviceProfile {
+                    id: connected.id.clone(),
+                    name: connected.label(),
+                    bindings: self.bindings.clone(),
+                    profiles: self.profiles.clone(),
+                });
+                self.devices.len() - 1
+            });
+        &mut self.devices[index]
+    }
+
     pub fn mapping(&self, application: Option<&ActiveApplication>) -> ActiveMapping<'_> {
+        self.mapping_for(None, application)
+    }
+
+    pub fn mapping_for(
+        &self,
+        device_id: Option<&str>,
+        application: Option<&ActiveApplication>,
+    ) -> ActiveMapping<'_> {
+        let (bindings, profiles) = device_id
+            .and_then(|id| self.devices.iter().find(|device| device.id == id))
+            .map(|device| (&device.bindings, &device.profiles))
+            .unwrap_or((&self.bindings, &self.profiles));
         if let Some(application) = application
-            && let Some((index, profile)) = self
-                .profiles
+            && let Some((index, profile)) = profiles
                 .iter()
                 .enumerate()
                 .find(|(_, profile)| profile.enabled && profile.matches(application))
@@ -83,7 +132,7 @@ impl Config {
             };
         }
         ActiveMapping {
-            bindings: &self.bindings,
+            bindings,
             profile_id: None,
             profile_name: None,
         }
@@ -106,6 +155,27 @@ pub struct ActiveMapping<'a> {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default)]
+pub struct DeviceProfile {
+    pub id: String,
+    pub name: String,
+    #[serde(flatten)]
+    pub bindings: Bindings,
+    pub profiles: Vec<ApplicationProfile>,
+}
+
+impl Default for DeviceProfile {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: "UC1104".into(),
+            bindings: Bindings::default(),
+            profiles: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Bindings {
     pub keys: [Action; 4],
     pub knob_press: Action,
@@ -115,6 +185,7 @@ pub struct Bindings {
     pub pressed_counter_clockwise: Option<Action>,
     pub rotation_rules: Vec<RotationRule>,
     pub acceleration: Acceleration,
+    pub led_status: LedStatusMode,
 }
 
 impl Default for Bindings {
@@ -128,6 +199,7 @@ impl Default for Bindings {
             pressed_counter_clockwise: None,
             rotation_rules: Vec::new(),
             acceleration: Acceleration::default(),
+            led_status: LedStatusMode::Disabled,
         }
     }
 }
@@ -313,6 +385,15 @@ pub enum Direction {
     #[default]
     Clockwise,
     CounterClockwise,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub enum LedStatusMode {
+    #[default]
+    Disabled,
+    CustomMode,
+    Activity,
+    CustomModeAndActivity,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]

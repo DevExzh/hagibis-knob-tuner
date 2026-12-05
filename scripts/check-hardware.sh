@@ -13,9 +13,9 @@ esac
 
 mode=${1:-all}
 case "$mode" in
-    all | two-key | pressed-knob | pressed-actions | action-tools | led | led-software | led-modes | storage | app-profiles | terminal-tmux | app-fallback) ;;
+    all | two-key | pressed-knob | pressed-actions | action-tools | led | led-software | led-status | led-modes | storage | app-profiles | terminal-tmux | app-fallback) ;;
     *)
-        printf 'Usage: %s [all|two-key|pressed-knob|pressed-actions|action-tools|led|led-software|led-modes|storage|app-profiles|terminal-tmux|app-fallback]\n' "$0" >&2
+        printf 'Usage: %s [all|two-key|pressed-knob|pressed-actions|action-tools|led|led-software|led-status|led-modes|storage|app-profiles|terminal-tmux|app-fallback]\n' "$0" >&2
         exit 2
         ;;
 esac
@@ -49,7 +49,7 @@ if [[ "$mode" == action-tools ]]; then
     counter_clockwise_test_action='{ Scroll = { horizontal = 0, vertical = -20 } }'
 fi
 
-if pgrep -fl '/Applications/Hagibis.app/' || pgrep -fl 'target/release/hagibis'; then
+if pgrep -ix hagibis; then
     printf '\nQuit the stock app and other HAGiBiS driver instances before testing.\n' >&2
     exit 1
 fi
@@ -394,6 +394,38 @@ check_led_modes() {
     fi
 }
 
+check_led_status() {
+    original_led_effect=$(read_led_effect)
+    led_restore_pending=true
+    printf '\nSaved the original LED effect: %s. Status changes are temporary.\n' "$original_led_effect"
+    if start_driver; then
+        check_led_gesture 'Ready status pattern' \
+            'Custom mode is active with ready + activity status.' \
+            'Did the light change to the slow breathing ready pattern?' || true
+        if ! "$aborted"; then
+            check_action 'Activity status pattern' \
+                'Press and release the top-left hub key once, then watch the light.' \
+                'key 1 ×1: Scroll (1, 0)' 1 \
+                'Did the light orbit briefly, then return to the ready pattern?' || true
+        fi
+        if ! stop_driver; then
+            record FAIL 'Status driver shutdown'
+        fi
+        if [[ $(read_led_effect) == "$original_led_effect" ]]; then
+            record PASS 'Original LED effect restored after status mode'
+        else
+            record FAIL 'Original LED effect restored after status mode'
+        fi
+        if verify_restoration; then
+            record PASS 'Firmware restoration after status mode'
+        else
+            record FAIL 'Firmware restoration after status mode'
+        fi
+    else
+        record FAIL 'Status driver startup'
+    fi
+}
+
 check_storage() {
     local actual reply i
     local connected=false
@@ -574,6 +606,12 @@ pressed_counter_clockwise = { Scroll = { horizontal = 0, vertical = 0 } }
 EOF
 fi
 
+if [[ "$mode" == led-status ]]; then
+    cat >> "$config" <<'EOF'
+led_status = "CustomModeAndActivity"
+EOF
+fi
+
 cat >> "$config" <<'EOF'
 
 [acceleration]
@@ -652,6 +690,38 @@ fast_repeat = 1
 EOF
 fi
 
+if [[ "$mode" == led-status ]]; then
+    device_id=$("$binary" devices | while IFS= read -r line; do
+        printf '%s\n' "${line#id=}" | cut -d' ' -f1
+        break
+    done)
+    if [[ -n "$device_id" ]]; then
+        cat >> "$config" <<EOF
+
+[[devices]]
+id = "$device_id"
+name = "Guided per-device test"
+keys = [
+    { Scroll = { horizontal = 1, vertical = 0 } },
+    { Scroll = { horizontal = 0, vertical = 0 } },
+    { Scroll = { horizontal = 0, vertical = 0 } },
+    { Scroll = { horizontal = 0, vertical = 0 } },
+]
+knob_press = { Scroll = { horizontal = 0, vertical = 0 } }
+clockwise = { Scroll = { horizontal = 0, vertical = 0 } }
+counter_clockwise = { Scroll = { horizontal = 0, vertical = 0 } }
+led_status = "CustomModeAndActivity"
+
+[devices.acceleration]
+medium_max_interval_ms = 180
+fast_max_interval_ms = 70
+slow_repeat = 1
+medium_repeat = 2
+fast_repeat = 5
+EOF
+    fi
+fi
+
 if [[ "$mode" == led-software || "$mode" == led-modes ]]; then
     printf '\nThis test changes the RGB effect temporarily, but not your saved settings or key assignments.\n'
     printf 'Watch the hub light when the script selects effects and answer the visible-response questions.\n'
@@ -701,6 +771,11 @@ if [[ "$mode" == app-profiles || "$mode" == terminal-tmux ]] && ! setup_tmux; th
         record FAIL 'tmux practice session setup'
     fi
     exit 1
+fi
+
+if [[ "$mode" == led-status ]]; then
+    check_led_status
+    exit $?
 fi
 
 if [[ "$mode" == storage ]]; then

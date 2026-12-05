@@ -22,7 +22,7 @@ pub struct InputShared {
     pub backend: AtomicU8,
     pub config: RwLock<Config>,
     pub application: RwLock<Option<ActiveApplication>>,
-    pub mapper: std::sync::Mutex<Mapper>,
+    pub mappers: std::sync::Mutex<std::collections::HashMap<String, Mapper>>,
 }
 
 impl InputShared {
@@ -35,7 +35,7 @@ impl InputShared {
             backend: AtomicU8::new(BACKEND_STARTING),
             config: RwLock::new(config),
             application: RwLock::new(None),
-            mapper: std::sync::Mutex::new(Mapper::default()),
+            mappers: std::sync::Mutex::new(std::collections::HashMap::new()),
         }
     }
 }
@@ -106,13 +106,14 @@ impl Dispatcher {
     fn reset_mapper(&self) {
         self.shared
             .input
-            .mapper
+            .mappers
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .reset();
+            .values_mut()
+            .for_each(Mapper::reset);
     }
 
-    fn zone(&mut self, zone: usize, pressed: bool) {
+    fn zone_for_device(&mut self, device_id: &str, zone: usize, pressed: bool) {
         if zone > 8 {
             return;
         }
@@ -124,7 +125,7 @@ impl Dispatcher {
             return;
         }
         self.shared.send(RuntimeEvent::Log(format!(
-            "zone {zone} {}",
+            "device {device_id} zone {zone} {}",
             if pressed { "pressed" } else { "released" }
         )));
         let event = match (zone, pressed) {
@@ -164,23 +165,31 @@ impl Dispatcher {
             return;
         };
         let application = crate::application::current();
-        let mut mapper = self
+        let mut mappers = self
             .shared
             .input
-            .mapper
+            .mappers
             .lock()
             .unwrap_or_else(|error| error.into_inner());
+        let mapper = mappers.entry(device_id.into()).or_default();
+        let configured_id = (device_id != "default").then_some(device_id);
         let effect = self
             .shared
             .input
             .config
             .read()
-            .map(|config| mapper.handle(event, config.mapping(application.as_ref())))
+            .map(|config| {
+                mapper.handle(
+                    event,
+                    config.mapping_for(configured_id, application.as_ref()),
+                )
+            })
             .unwrap_or(None);
-        drop(mapper);
+        drop(mappers);
         let Some(effect) = effect else {
             return;
         };
+        self.shared.mark_activity();
         self.shared.send(RuntimeEvent::Action(format!(
             "{} ×{}: {}",
             effect.reason,
@@ -212,8 +221,8 @@ fn run_hook(dispatcher: Dispatcher) {
 
 #[cfg(target_os = "linux")]
 fn run_evdev(mut dispatcher: Dispatcher) {
-    let mut device = match open_uc1104_keyboard() {
-        Ok(device) => device,
+    let mut devices = match open_uc1104_keyboards() {
+        Ok(devices) => devices,
         Err(error) => {
             dispatcher
                 .shared
@@ -226,7 +235,9 @@ fn run_evdev(mut dispatcher: Dispatcher) {
     loop {
         if !dispatcher.shared.input.engaged.load(Ordering::Acquire) {
             if grabbed {
-                let _ = device.ungrab();
+                for (_, device) in &mut devices {
+                    let _ = device.ungrab();
+                }
                 grabbed = false;
             }
             dispatcher
@@ -238,7 +249,17 @@ fn run_evdev(mut dispatcher: Dispatcher) {
             continue;
         }
         if !grabbed {
-            if let Err(error) = device.grab() {
+            let mut failed = None;
+            for (_, device) in &mut devices {
+                if let Err(error) = device.grab() {
+                    failed = Some(error);
+                    break;
+                }
+            }
+            if let Some(error) = failed {
+                for (_, device) in &mut devices {
+                    let _ = device.ungrab();
+                }
                 dispatcher
                     .shared
                     .backend_failed(format!("cannot grab the UC1104 evdev keyboard: {error}"));
@@ -252,22 +273,30 @@ fn run_evdev(mut dispatcher: Dispatcher) {
                 .store(true, Ordering::Release);
         }
         let mut disconnected = None;
-        match device.fetch_events() {
-            Ok(events) => {
-                for event in events {
-                    if event.event_type() == evdev::EventType::KEY
-                        && (183..=191).contains(&event.code())
-                        && event.value() != 2
-                    {
-                        dispatcher.zone((event.code() - 183) as usize, event.value() == 1);
+        for (device_id, device) in &mut devices {
+            match device.fetch_events() {
+                Ok(events) => {
+                    for event in events {
+                        if event.event_type() == evdev::EventType::KEY
+                            && (183..=191).contains(&event.code())
+                            && event.value() != 2
+                        {
+                            dispatcher.zone_for_device(
+                                device_id,
+                                (event.code() - 183) as usize,
+                                event.value() == 1,
+                            );
+                        }
                     }
                 }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+                Err(error) => disconnected = Some(error),
             }
-            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
-            Err(error) => disconnected = Some(error),
         }
         if let Some(error) = disconnected {
-            let _ = device.ungrab();
+            for (_, device) in &mut devices {
+                let _ = device.ungrab();
+            }
             dispatcher
                 .shared
                 .backend_failed(format!("UC1104 evdev keyboard disconnected: {error}"));
@@ -278,24 +307,45 @@ fn run_evdev(mut dispatcher: Dispatcher) {
 }
 
 #[cfg(target_os = "linux")]
-fn open_uc1104_keyboard() -> std::io::Result<evdev::Device> {
-    for entry in std::fs::read_dir("/dev/input")?.flatten() {
-        let Ok(device) = evdev::Device::open(entry.path()) else {
+fn open_uc1104_keyboards() -> std::io::Result<Vec<(String, evdev::Device)>> {
+    let api = crate::device::HidApi::new()?;
+    let connected = crate::device::connected_devices(&api);
+    let mut devices = Vec::new();
+    for connected in connected {
+        if connected.ambiguous {
+            continue;
+        }
+        let Some(topology) = connected.topology else {
             continue;
         };
-        let id = device.input_id();
-        if id.vendor() != crate::device::VENDOR_ID || id.product() != crate::device::PRODUCT_ID {
-            continue;
-        }
-        let supports_triggers = device.supported_keys().is_some_and(|keys| {
-            keys.contains(evdev::KeyCode::KEY_F13) && keys.contains(evdev::KeyCode::KEY_F21)
-        });
-        if supports_triggers && device.set_nonblocking(true).is_ok() {
-            return Ok(device);
+        for entry in std::fs::read_dir("/dev/input")?.flatten() {
+            if crate::device::topology_from_device_path(&entry.path()).as_deref()
+                != Some(topology.as_str())
+            {
+                continue;
+            }
+            let Ok(device) = evdev::Device::open(entry.path()) else {
+                continue;
+            };
+            let id = device.input_id();
+            if id.vendor() != crate::device::VENDOR_ID || id.product() != crate::device::PRODUCT_ID
+            {
+                continue;
+            }
+            let supports_triggers = device.supported_keys().is_some_and(|keys| {
+                keys.contains(evdev::KeyCode::KEY_F13) && keys.contains(evdev::KeyCode::KEY_F21)
+            });
+            if supports_triggers && device.set_nonblocking(true).is_ok() {
+                devices.push((connected.id.clone(), device));
+                break;
+            }
         }
     }
-    Err(std::io::Error::new(
-        std::io::ErrorKind::NotFound,
-        "no UC1104 node with F13-F21 support; add the user to the input group",
-    ))
+    if devices.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "no UC1104 node with F13-F21 support; add the user to the input group",
+        ));
+    }
+    Ok(devices)
 }

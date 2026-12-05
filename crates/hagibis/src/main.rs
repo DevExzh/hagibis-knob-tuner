@@ -19,6 +19,7 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     List,
+    Devices,
     Probe,
     Query {
         command: u8,
@@ -85,6 +86,19 @@ fn main() -> Result<()> {
                     info.usage_page(),
                     info.usage(),
                     info.path().to_string_lossy()
+                );
+            }
+        }
+        Command::Devices => {
+            for device in hagibis_core::device::connected_devices(&api) {
+                println!(
+                    "id={} label={} vendor_path={} keyboard_path={} serial={} ambiguous={}",
+                    device.id,
+                    device.label(),
+                    device.path,
+                    device.keyboard_path.as_deref().unwrap_or(""),
+                    device.serial_number.as_deref().unwrap_or(""),
+                    device.ambiguous
                 );
             }
         }
@@ -369,7 +383,7 @@ fn self_check() -> Result<()> {
         .profiles
         .push(ApplicationProfile::terminal_tmux(&application_choice));
     let serialized = toml::to_string_pretty(&config)?;
-    let restored: Config = toml::from_str(&serialized)?;
+    let mut restored: Config = toml::from_str(&serialized)?;
     restored.validate()?;
     anyhow::ensure!(restored.language.as_deref() == Some("zh-Hans"));
     let terminal = ActiveApplication {
@@ -400,8 +414,29 @@ fn self_check() -> Result<()> {
         bundle_id: Some("com.apple.TextEdit".into()),
     };
     anyhow::ensure!(restored.mapping(Some(&other)).profile_id.is_none());
+    let connected = hagibis_core::device::ConnectedDevice {
+        id: "usb:test-device".into(),
+        path: "session:test-vendor".into(),
+        keyboard_path: Some("session:test-keyboard".into()),
+        serial_number: None,
+        topology: Some("usb:test-device".into()),
+        ambiguous: false,
+    };
+    restored.configure_device(&connected).bindings.clockwise = Action::Mute;
+    anyhow::ensure!(matches!(
+        restored
+            .mapping_for(Some("usb:test-device"), None)
+            .bindings
+            .clockwise,
+        Action::Mute
+    ));
+    anyhow::ensure!(matches!(
+        restored.mapping(None).bindings.clockwise,
+        Action::VolumeUp
+    ));
+    restored.validate()?;
     println!(
-        "profiles and language: TOML round-trip, generic terminal routing, and global fallback match"
+        "profiles and language: TOML round-trip, generic terminal routing, per-device mappings, and global fallback match"
     );
     Ok(())
 }

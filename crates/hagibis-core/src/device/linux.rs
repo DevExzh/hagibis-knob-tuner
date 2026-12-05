@@ -50,6 +50,8 @@ pub struct DeviceInfo {
     usage: u16,
     interface_number: i32,
     path: PathBuf,
+    serial_number: Option<String>,
+    pub topology: Option<String>,
 }
 
 impl DeviceInfo {
@@ -59,6 +61,13 @@ impl DeviceInfo {
         let (vendor_id, product_id) = parse_hid_id(&uevent)?;
         let descriptor = fs::read(device_path.join("report_descriptor")).unwrap_or_default();
         let (interface_number, usage_page, usage) = identify_descriptor(&descriptor);
+        let topology = usb_topology(&device_path).map(|path| path.to_string_lossy().into_owned());
+        let serial_number = topology.as_ref().and_then(|topology| {
+            fs::read_to_string(Path::new(topology).join("serial"))
+                .ok()
+                .map(|serial| serial.trim().to_owned())
+                .filter(|serial| !serial.is_empty())
+        });
         Some(Self {
             vendor_id,
             product_id,
@@ -66,6 +75,8 @@ impl DeviceInfo {
             usage,
             interface_number,
             path: Path::new("/dev").join(name),
+            serial_number,
+            topology,
         })
     }
 
@@ -91,6 +102,10 @@ impl DeviceInfo {
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    pub fn serial_number(&self) -> Option<&str> {
+        self.serial_number.as_deref()
     }
 
     pub fn open_device(&self, _api: &HidApi) -> io::Result<PlatformDevice> {
@@ -182,6 +197,22 @@ pub fn matching_devices(api: &HidApi) -> impl Iterator<Item = DeviceInfo> {
 
 pub fn find(api: &HidApi, usage_page: u16, usage: u16) -> Option<DeviceInfo> {
     matching_devices(api).find(|info| info.usage_page() == usage_page && info.usage() == usage)
+}
+
+pub fn topology_from_device_path(device_path: &Path) -> Option<String> {
+    usb_topology(device_path).map(|path| path.to_string_lossy().into_owned())
+}
+
+fn usb_topology(device_path: &Path) -> Option<PathBuf> {
+    let path = fs::canonicalize(device_path).ok()?;
+    for ancestor in path.ancestors() {
+        if fs::read_to_string(ancestor.join("devtype"))
+            .is_ok_and(|devtype| devtype.trim() == "usb_device")
+        {
+            return Some(ancestor.to_path_buf());
+        }
+    }
+    None
 }
 
 fn parse_hid_id(uevent: &str) -> Option<(u16, u16)> {

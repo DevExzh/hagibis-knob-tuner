@@ -177,20 +177,7 @@ pub fn load_icon(source: &Path) -> Option<ApplicationIcon> {
                 return Some(icon);
             }
         }
-        let file_name = source.file_name()?.to_string_lossy();
-        let output = directory.join(format!("{file_name}.png"));
-        let mut thumbnail = std::process::Command::new("qlmanage");
-        thumbnail
-            .arg("-t")
-            .arg("-s")
-            .arg("96")
-            .arg("-o")
-            .arg(&directory)
-            .arg(source);
-        if !command_succeeds(&mut thumbnail, 3) {
-            return None;
-        }
-        decode_icon(&std::fs::read(output).ok()?)
+        None
     })();
     let _ = std::fs::remove_dir_all(directory);
     result

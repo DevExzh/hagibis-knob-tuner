@@ -41,6 +41,15 @@ impl ApplicationManager {
         }
     }
 
+    pub fn foreground_icon(
+        &mut self,
+        context: &egui::Context,
+        application: &ActiveApplication,
+    ) -> Option<egui::TextureHandle> {
+        let choice = ApplicationChoice::from(application);
+        self.icon(context, &choice)
+    }
+
     pub fn open_launch_picker(&mut self, editor_id: String) {
         self.search.clear();
         self.launch_editor = Some(editor_id);

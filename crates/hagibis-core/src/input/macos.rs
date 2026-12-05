@@ -1,6 +1,6 @@
 use super::Dispatcher;
 use crate::device::{
-    HidApi, KEYBOARD_USAGE, KEYBOARD_USAGE_PAGE, PRODUCT_ID, VENDOR_ID, matching_devices,
+    HidApi, KEYBOARD_USAGE, KEYBOARD_USAGE_PAGE, connected_devices, matching_devices,
 };
 use crate::runtime::{RuntimeEvent, Shared};
 use anyhow::{Context, Result};
@@ -118,42 +118,55 @@ pub fn run(dispatcher: Dispatcher) {
 fn raw_capture(shared: Arc<Shared>) -> Result<()> {
     let mut dispatcher = Dispatcher::new(shared.clone())?;
     let api = HidApi::new().context("cannot initialize raw keyboard input")?;
-    let info = matching_devices(&api)
-        .find(|info| {
-            info.vendor_id() == VENDOR_ID
-                && info.product_id() == PRODUCT_ID
-                && info.usage_page() == KEYBOARD_USAGE_PAGE
-                && info.usage() == KEYBOARD_USAGE
-        })
-        .context("UC1104 keyboard interface not found for raw input")?;
-    let device = info
-        .open_device(&api)
-        .context("cannot open UC1104 for raw keyboard input")?;
+    let mut readers = Vec::new();
+    for connected in connected_devices(&api) {
+        if connected.ambiguous {
+            anyhow::bail!("cannot identify a UC1104 keyboard unambiguously");
+        }
+        let keyboard_path = connected
+            .keyboard_path
+            .context("UC1104 keyboard interface not found for raw input")?;
+        let info = matching_devices(&api)
+            .find(|info| {
+                info.usage_page() == KEYBOARD_USAGE_PAGE
+                    && info.usage() == KEYBOARD_USAGE
+                    && info.path().to_string_lossy() == keyboard_path
+            })
+            .context("UC1104 keyboard interface not found for raw input")?;
+        let device = info
+            .open_device(&api)
+            .context("cannot open UC1104 for raw keyboard input")?;
+        readers.push((connected.id, device, [false; 9]));
+    }
+    if readers.is_empty() {
+        anyhow::bail!("no UC1104 keyboard is connected");
+    }
     shared.input.capture_ready.store(true, Ordering::Release);
-    let mut pressed = [false; 9];
     let mut buffer = [0_u8; 64];
     loop {
-        if !shared.input.engaged.load(Ordering::Acquire) {
-            pressed = [false; 9];
-        }
-        let count = device
-            .read_timeout(&mut buffer, 100)
-            .context("failed to read raw UC1104 keyboard input")?;
-        if count < 3 || !shared.input.engaged.load(Ordering::Acquire) {
-            continue;
-        }
-        let mut next = [false; 9];
-        for &usage in &buffer[2..count] {
-            if (0x68..=0x70).contains(&usage) {
-                next[usize::from(usage - 0x68)] = true;
+        for (device_id, device, pressed) in &mut readers {
+            if !shared.input.engaged.load(Ordering::Acquire) {
+                *pressed = [false; 9];
             }
-        }
-        for zone in 0..9 {
-            if next[zone] != pressed[zone] {
-                dispatcher.zone(zone, next[zone]);
+            let count = device
+                .read_timeout(&mut buffer, 10)
+                .context("failed to read raw UC1104 keyboard input")?;
+            if count < 3 || !shared.input.engaged.load(Ordering::Acquire) {
+                continue;
             }
+            let mut next = [false; 9];
+            for &usage in &buffer[2..count] {
+                if (0x68..=0x70).contains(&usage) {
+                    next[usize::from(usage - 0x68)] = true;
+                }
+            }
+            for zone in 0..9 {
+                if next[zone] != pressed[zone] {
+                    dispatcher.zone_for_device(device_id, zone, next[zone]);
+                }
+            }
+            *pressed = next;
         }
-        pressed = next;
     }
 }
 

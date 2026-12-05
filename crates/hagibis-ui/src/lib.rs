@@ -8,16 +8,27 @@ use effects::EffectPreviews;
 use eframe::egui;
 use hagibis_core::application::ActiveApplication;
 use hagibis_core::config::{
-    Action, Bindings, Config, Direction, MouseButton, RotationRule, SpeedBand, TmuxDirection,
-    TmuxOperation, config_path,
+    Action, Bindings, Config, Direction, LedStatusMode, MouseButton, RotationRule, SpeedBand,
+    TmuxDirection, TmuxOperation, config_path,
 };
+use hagibis_core::device::{ConnectedDevice, HidApi, connected_devices};
 use hagibis_core::runtime::{Driver, RuntimeEvent};
 use i18n::{Language, action_label, tr};
 use std::collections::VecDeque;
 use std::time::Duration;
 
 fn configure_fonts(context: &egui::Context) {
-    let candidates = [
+    let system_ui = [
+        "/System/Library/Fonts/SFNS.ttf",
+        "/System/Library/Fonts/SFNSRounded.ttf",
+        "/System/Library/Fonts/HelveticaNeue.ttc",
+        "C:\\Windows\\Fonts\\segoeui.ttf",
+        "C:\\Windows\\Fonts\\tahoma.ttf",
+        "/usr/share/fonts/opentype/noto/NotoSans-Regular.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/liberation2/LiberationSans-Regular.ttf",
+    ];
+    let cjk = [
         "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
         "/System/Library/Fonts/Hiragino Sans GB.ttc",
         "/System/Library/Fonts/Supplemental/Songti.ttc",
@@ -30,23 +41,31 @@ fn configure_fonts(context: &egui::Context) {
         "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
         "/usr/share/fonts/truetype/arphic/uming.ttc",
     ];
-    for path in candidates {
-        let Ok(bytes) = std::fs::read(path) else {
-            continue;
-        };
-        let mut definitions = egui::FontDefinitions::default();
-        definitions.font_data.insert(
-            "system-cjk".into(),
-            egui::FontData::from_owned(bytes).into(),
-        );
-        for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
-            if let Some(fonts) = definitions.families.get_mut(&family) {
-                fonts.push("system-cjk".into());
+    let mut definitions = egui::FontDefinitions::default();
+    for (name, primary, candidates) in [
+        ("system-ui", true, system_ui.as_slice()),
+        ("system-cjk", false, cjk.as_slice()),
+    ] {
+        for path in candidates {
+            let Ok(bytes) = std::fs::read(path) else {
+                continue;
+            };
+            definitions
+                .font_data
+                .insert(name.into(), egui::FontData::from_owned(bytes).into());
+            for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+                if let Some(fonts) = definitions.families.get_mut(&family) {
+                    if primary {
+                        fonts.insert(0, name.into());
+                    } else {
+                        fonts.push(name.into());
+                    }
+                }
             }
+            break;
         }
-        context.set_fonts(definitions);
-        break;
     }
+    context.set_fonts(definitions);
 }
 
 pub fn run(mut config: Config) -> Result<()> {
@@ -58,11 +77,23 @@ pub fn run(mut config: Config) -> Result<()> {
     config.language = Some(language.code().into());
     let (events, receiver) = std::sync::mpsc::channel();
     let driver = Driver::new(config.clone(), events)?;
+    let devices = HidApi::new()
+        .map(|api| connected_devices(&api))
+        .unwrap_or_default();
     let led_effect = driver.read_led_effect().ok();
+    let viewport = egui::ViewportBuilder::default()
+        .with_inner_size([900.0, 940.0])
+        .with_min_inner_size([700.0, 600.0]);
+    #[cfg(target_os = "macos")]
+    let viewport = viewport
+        .with_fullsize_content_view(true)
+        .with_title_shown(false)
+        .with_titlebar_shown(false)
+        .with_titlebar_buttons_shown(true);
+    #[cfg(not(target_os = "macos"))]
+    let viewport = viewport.with_decorations(false);
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([900.0, 940.0])
-            .with_min_inner_size([700.0, 600.0]),
+        viewport,
         ..Default::default()
     };
     eframe::run_native(
@@ -81,6 +112,8 @@ pub fn run(mut config: Config) -> Result<()> {
                 error: None,
                 applications: ApplicationManager::new(),
                 effect_previews,
+                devices,
+                selected_device: None,
                 selected_profile: None,
                 selected_control: 0,
                 selected_rotation: RotationSelection::default(),
@@ -103,6 +136,8 @@ struct SettingsApp {
     error: Option<String>,
     applications: ApplicationManager,
     effect_previews: EffectPreviews,
+    devices: Vec<ConnectedDevice>,
+    selected_device: Option<String>,
     selected_profile: Option<usize>,
     selected_control: usize,
     selected_rotation: RotationSelection,
@@ -221,26 +256,171 @@ impl SettingsApp {
         }
     }
 
-    fn application_summary(&self, ui: &mut egui::Ui) {
-        if let Some(application) = &self.active_application {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(self.t("Foreground application:"));
-                ui.strong(&application.name);
-                if let Some(bundle_id) = &application.bundle_id {
-                    ui.small(bundle_id);
-                }
-                let profile = self
-                    .config
-                    .profile_for(Some(application))
-                    .map(|index| self.config.profiles[index].name.as_str())
-                    .unwrap_or_else(|| self.t("Global"));
-                ui.label(format!("→ {profile}"));
-            });
-        } else if cfg!(target_os = "linux") {
-            ui.small(self.t("Foreground app unavailable. App profiles require X11/XWayland; native Wayland has no universal foreground-app API."));
-        } else {
-            ui.small(self.t("Detecting the foreground application…"));
+    fn refresh_devices(&mut self) {
+        self.devices = HidApi::new()
+            .map(|api| connected_devices(&api))
+            .unwrap_or_default();
+        if self
+            .selected_device
+            .as_ref()
+            .is_some_and(|selected| !self.devices.iter().any(|device| &device.id == selected))
+        {
+            self.selected_device = None;
+            self.selected_profile = None;
+            self.driver.select_device(None);
         }
+    }
+
+    fn device_selector(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(self.t("Device:"));
+            let global_defaults = self.t("Global defaults").to_owned();
+            let previous = self.selected_device.clone();
+            let selected_label = self
+                .selected_device
+                .as_ref()
+                .and_then(|id| self.devices.iter().find(|device| &device.id == id))
+                .map(|device| device.label())
+                .unwrap_or(global_defaults.clone());
+            egui::ComboBox::from_id_salt("device-selector")
+                .selected_text(selected_label)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.selected_device, None, global_defaults);
+                    for device in &self.devices {
+                        ui.selectable_value(
+                            &mut self.selected_device,
+                            Some(device.id.clone()),
+                            device.label(),
+                        );
+                    }
+                });
+            if previous != self.selected_device {
+                self.selected_profile = None;
+                let connected = self
+                    .selected_device
+                    .as_ref()
+                    .and_then(|id| self.devices.iter().find(|device| &device.id == id))
+                    .cloned();
+                if let Some(connected) = connected {
+                    self.config.configure_device(&connected);
+                }
+                self.driver.select_device(self.selected_device.clone());
+                self.refresh_led_effect();
+            }
+            if ui.button(self.t("Refresh")).clicked() {
+                self.refresh_devices();
+            }
+        });
+        if self.selected_device.is_some() {
+            ui.small(self.t(
+                "Editing this device only. USB connection identity is not a factory-unique serial.",
+            ));
+        } else if self.devices.len() > 1 {
+            ui.small(self.t("Select a device to edit its bindings and LED independently. Global defaults apply to unconfigured devices."));
+        } else {
+            ui.small(self.t("Select the connected device to create independent settings, or keep global defaults."));
+        }
+    }
+
+    fn title_bar(&mut self, ui: &mut egui::Ui) {
+        egui::Panel::top("titlebar").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let drag_rect = egui::Rect::from_min_size(
+                    ui.max_rect().min + egui::vec2(120.0, 0.0),
+                    egui::vec2(350.0, ui.max_rect().height()),
+                );
+                #[cfg(target_os = "macos")]
+                ui.add_space(72.0);
+                #[cfg(not(target_os = "macos"))]
+                {
+                    if ui.button("×").clicked() {
+                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    if ui.button("−").clicked() {
+                        ui.ctx()
+                            .send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                    }
+                    let maximized = ui.input(|input| input.viewport().maximized.unwrap_or(false));
+                    if ui.button("□").clicked() {
+                        ui.ctx()
+                            .send_viewport_cmd(egui::ViewportCommand::Maximized(!maximized));
+                    }
+                    ui.separator();
+                }
+                ui.strong("HAGiBiS");
+                let application = self.active_application.clone();
+                if let Some(application) = application.as_ref() {
+                    if let Some(icon) = self.applications.foreground_icon(ui.ctx(), application) {
+                        ui.add(egui::Image::new(&icon).fit_to_exact_size(egui::Vec2::splat(18.0)));
+                    }
+                    ui.label(&application.name);
+                    let profile = if let Some(device_id) = self.selected_device.as_ref() {
+                        self.config
+                            .devices
+                            .iter()
+                            .find(|device| &device.id == device_id)
+                            .and_then(|device| {
+                                device
+                                    .profiles
+                                    .iter()
+                                    .position(|profile| {
+                                        profile.enabled && profile.matches(application)
+                                    })
+                                    .map(|index| device.profiles[index].name.as_str())
+                            })
+                            .unwrap_or_else(|| self.t("Global"))
+                    } else {
+                        self.config
+                            .profile_for(Some(application))
+                            .map(|index| self.config.profiles[index].name.as_str())
+                            .unwrap_or_else(|| self.t("Global"))
+                    };
+                    ui.small(format!("→ {profile}"));
+                } else {
+                    ui.small(self.t("Detecting the foreground application…"));
+                }
+                let (label, color) = if self.running {
+                    (self.t("CUSTOM MODE"), egui::Color32::from_rgb(40, 180, 100))
+                } else {
+                    (self.t("PASS THROUGH"), egui::Color32::GRAY)
+                };
+                ui.colored_label(color, label);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let previous = self.language;
+                    egui::ComboBox::from_id_salt("ui-language")
+                        .selected_text(self.language.native_name())
+                        .show_ui(ui, |ui| {
+                            for language in Language::ALL {
+                                ui.selectable_value(
+                                    &mut self.language,
+                                    language,
+                                    language.native_name(),
+                                );
+                            }
+                        });
+                    if self.language != previous {
+                        self.config.language = Some(self.language.code().into());
+                    }
+                    if ui.button(self.t("Save & apply")).clicked() {
+                        self.save();
+                    }
+                    if ui
+                        .button(self.t(if self.running { "Stop" } else { "Start" }))
+                        .clicked()
+                    {
+                        self.toggle_running();
+                    }
+                });
+                let response = ui.interact(
+                    drag_rect,
+                    egui::Id::unique("titlebar-drag"),
+                    egui::Sense::drag(),
+                );
+                if response.drag_started() {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                }
+            });
+        });
     }
 }
 
@@ -251,42 +431,7 @@ impl eframe::App for SettingsApp {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        egui::Panel::top("header").show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.heading("HAGiBiS Knob Tuner");
-                ui.separator();
-                let (label, color) = if self.running {
-                    (self.t("CUSTOM MODE"), egui::Color32::from_rgb(40, 180, 100))
-                } else {
-                    (self.t("PASS THROUGH"), egui::Color32::GRAY)
-                };
-                ui.colored_label(color, label);
-                if ui
-                    .button(self.t(if self.running { "Stop" } else { "Start" }))
-                    .clicked()
-                {
-                    self.toggle_running();
-                }
-                if ui.button(self.t("Save & apply")).clicked() {
-                    self.save();
-                }
-                let previous = self.language;
-                egui::ComboBox::from_id_salt("ui-language")
-                    .selected_text(self.language.native_name())
-                    .show_ui(ui, |ui| {
-                        for language in Language::ALL {
-                            ui.selectable_value(
-                                &mut self.language,
-                                language,
-                                language.native_name(),
-                            );
-                        }
-                    });
-                if self.language != previous {
-                    self.config.language = Some(self.language.code().into());
-                }
-            });
-        });
+        self.title_bar(ui);
         egui::Panel::bottom("log").show(ui, |ui| {
             if let Some(error) = &self.error {
                 ui.colored_label(egui::Color32::LIGHT_RED, error);
@@ -301,11 +446,24 @@ impl eframe::App for SettingsApp {
         });
         egui::CentralPanel::default().show(ui, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
-                self.application_summary(ui);
+                self.device_selector(ui);
                 ui.separator();
+                {
+                let editor_prefix = self.selected_device.clone().unwrap_or_else(|| "global".into());
+                let (profiles, bindings) = if let Some(device_id) = self.selected_device.clone() {
+                    let device = self
+                        .config
+                        .devices
+                        .iter_mut()
+                        .find(|device| device.id == device_id)
+                        .expect("selected device is configured");
+                    (&mut device.profiles, &mut device.bindings)
+                } else {
+                    (&mut self.config.profiles, &mut self.config.bindings)
+                };
                 self.applications.profile_selector(
                     ui,
-                    &mut self.config.profiles,
+                    &mut *profiles,
                     &mut self.selected_profile,
                     self.language,
                 );
@@ -313,7 +471,7 @@ impl eframe::App for SettingsApp {
                     let application = self.active_application.clone();
                     self.applications.profile_editor(
                         ui,
-                        &mut self.config.profiles[index],
+                        &mut profiles[index],
                         application.as_ref(),
                         self.language,
                     );
@@ -322,8 +480,8 @@ impl eframe::App for SettingsApp {
                 if let Some(index) = self.selected_profile {
                     bindings_editor(
                         ui,
-                        &mut self.config.profiles[index].bindings,
-                        format!("profile-{index}"),
+                        &mut profiles[index].bindings,
+                        format!("{editor_prefix}-profile-{index}"),
                         &mut self.selected_control,
                         &mut self.selected_rotation,
                         &mut self.applications,
@@ -332,16 +490,70 @@ impl eframe::App for SettingsApp {
                 } else {
                     bindings_editor(
                         ui,
-                        &mut self.config.bindings,
-                        "global".into(),
+                        bindings,
+                        format!("{editor_prefix}-global"),
                         &mut self.selected_control,
                         &mut self.selected_rotation,
                         &mut self.applications,
                         self.language,
                     );
                 }
+                let context = ui.ctx().clone();
+                let application = self.active_application.clone();
+                self.applications.show_picker(
+                    &context,
+                    &mut *profiles,
+                    &mut self.selected_profile,
+                    application.as_ref(),
+                    self.language,
+                );
+                }
                 ui.separator();
                 ui.heading(self.t("LED effects"));
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(self.t("Status indicator:"));
+                    let language = self.language;
+                    let status = if let Some(device_id) = self.selected_device.as_ref() {
+                        &mut self
+                            .config
+                            .devices
+                            .iter_mut()
+                            .find(|device| &device.id == device_id)
+                            .expect("selected device is configured")
+                            .bindings
+                            .led_status
+                    } else {
+                        &mut self.config.bindings.led_status
+                    };
+                    egui::ComboBox::from_id_salt("led-status-mode")
+                        .selected_text(tr(
+                            language,
+                            match status {
+                                LedStatusMode::Disabled => "Disabled",
+                                LedStatusMode::CustomMode => "Ready when custom mode is active",
+                                LedStatusMode::Activity => "Flash on actions and errors",
+                                LedStatusMode::CustomModeAndActivity => {
+                                    "Ready + activity/error flashes"
+                                }
+                            },
+                        ))
+                        .show_ui(ui, |ui| {
+                            for (mode, label) in [
+                                (LedStatusMode::Disabled, "Disabled"),
+                                (
+                                    LedStatusMode::CustomMode,
+                                    "Ready when custom mode is active",
+                                ),
+                                (LedStatusMode::Activity, "Flash on actions and errors"),
+                                (
+                                    LedStatusMode::CustomModeAndActivity,
+                                    "Ready + activity/error flashes",
+                                ),
+                            ] {
+                                ui.selectable_value(status, mode, tr(language, label));
+                            }
+                        });
+                });
                 ui.horizontal_wrapped(|ui| {
                     ui.label(self.t("Current:"));
                     ui.strong(match self.led_effect {
@@ -372,19 +584,11 @@ impl eframe::App for SettingsApp {
                         self.set_led_effect(self.led_effect_input);
                     }
                 });
+                ui.small(self.t("Status patterns use firmware-generated motion: ready breathes slowly, activity orbits, and errors blink. No custom RGB protocol is required."));
                 ui.small(self.t("Live previews use the observed color order and timing. Choose one, then apply it. A green dot marks the effect read back from the device."));
                 ui.small(self.t("Hardware alternative: hold the bottom-left key for 3 seconds to toggle the light, or the bottom-right key for 3 seconds to select the next effect."));
             });
         });
-        let context = ui.ctx().clone();
-        let application = self.active_application.clone();
-        self.applications.show_picker(
-            &context,
-            &mut self.config.profiles,
-            &mut self.selected_profile,
-            application.as_ref(),
-            self.language,
-        );
     }
 }
 
@@ -895,6 +1099,240 @@ fn pressed_action_editor(
     }
 }
 
+#[derive(Clone, Copy)]
+enum ActionIcon {
+    Disabled,
+    Keyboard,
+    SunUp,
+    SunDown,
+    Speaker,
+    Mute,
+    PlayPause,
+    Stop,
+    Next,
+    Previous,
+    Mouse,
+    Wheel,
+    Launch,
+    Link,
+    Terminal,
+}
+
+fn action_icon(action: &Action) -> ActionIcon {
+    match action {
+        Action::None => ActionIcon::Disabled,
+        Action::Keystroke { .. } => ActionIcon::Keyboard,
+        Action::BrightnessUp => ActionIcon::SunUp,
+        Action::BrightnessDown => ActionIcon::SunDown,
+        Action::VolumeUp | Action::VolumeDown => ActionIcon::Speaker,
+        Action::Mute => ActionIcon::Mute,
+        Action::PlayPause => ActionIcon::PlayPause,
+        Action::MediaStop => ActionIcon::Stop,
+        Action::NextTrack => ActionIcon::Next,
+        Action::PreviousTrack => ActionIcon::Previous,
+        Action::MouseClick { .. } => ActionIcon::Mouse,
+        Action::Scroll { .. } => ActionIcon::Wheel,
+        Action::LaunchApplication { .. } => ActionIcon::Launch,
+        Action::OpenUrl { .. } => ActionIcon::Link,
+        Action::Tmux { .. } => ActionIcon::Terminal,
+    }
+}
+
+fn draw_action_icon(ui: &mut egui::Ui, icon: ActionIcon) {
+    let (response, painter) = ui.allocate_painter(egui::Vec2::splat(18.0), egui::Sense::hover());
+    let rect = response.rect.shrink(2.0);
+    let color = ui.visuals().text_color();
+    let stroke = egui::Stroke::new(1.3, color);
+    let center = rect.center();
+    match icon {
+        ActionIcon::Disabled => {
+            painter.circle_stroke(center, 6.0, stroke);
+            painter.line_segment(
+                [
+                    center + egui::vec2(-4.0, 4.0),
+                    center + egui::vec2(4.0, -4.0),
+                ],
+                stroke,
+            );
+        }
+        ActionIcon::Keyboard => {
+            painter.rect_stroke(rect, 2.0, stroke, egui::StrokeKind::Inside);
+            for row in 0..2 {
+                for column in 0..4 {
+                    painter.circle_filled(
+                        rect.left_top()
+                            + egui::vec2(3.0 + column as f32 * 3.0, 4.0 + row as f32 * 4.0),
+                        0.65,
+                        color,
+                    );
+                }
+            }
+            painter.line_segment(
+                [
+                    rect.left_bottom() + egui::vec2(3.0, -2.0),
+                    rect.right_bottom() + egui::vec2(-3.0, -2.0),
+                ],
+                stroke,
+            );
+        }
+        ActionIcon::SunUp | ActionIcon::SunDown => {
+            painter.circle_stroke(center, 3.0, stroke);
+            for index in 0..8 {
+                let angle = index as f32 * std::f32::consts::TAU / 8.0;
+                let direction = egui::vec2(angle.cos(), angle.sin());
+                painter.line_segment([center + direction * 5.0, center + direction * 7.0], stroke);
+            }
+            let direction = if matches!(icon, ActionIcon::SunUp) {
+                -1.0
+            } else {
+                1.0
+            };
+            let x = rect.right() - 1.0;
+            painter.line_segment(
+                [
+                    egui::pos2(x, center.y - direction * 5.0),
+                    egui::pos2(x, center.y + direction * 5.0),
+                ],
+                stroke,
+            );
+        }
+        ActionIcon::Speaker | ActionIcon::Mute => {
+            painter.add(egui::epaint::PathShape::convex_polygon(
+                vec![
+                    rect.left_top() + egui::vec2(0.0, 5.0),
+                    rect.left_top() + egui::vec2(3.0, 5.0),
+                    rect.left_top() + egui::vec2(7.0, 1.0),
+                    rect.right_bottom() + egui::vec2(-7.0, -1.0),
+                    rect.left_bottom() + egui::vec2(3.0, -5.0),
+                    rect.left_bottom() + egui::vec2(0.0, -5.0),
+                ],
+                color,
+                egui::Stroke::NONE,
+            ));
+            painter.line_segment(
+                [
+                    rect.right_top() + egui::vec2(-4.0, 3.0),
+                    rect.right_bottom() + egui::vec2(0.0, -3.0),
+                ],
+                stroke,
+            );
+            if matches!(icon, ActionIcon::Mute) {
+                painter.line_segment([rect.left_top(), rect.right_bottom()], stroke);
+            }
+        }
+        ActionIcon::PlayPause => {
+            painter.add(egui::epaint::PathShape::convex_polygon(
+                vec![
+                    rect.left_top(),
+                    rect.left_bottom(),
+                    egui::pos2(rect.center().x, center.y),
+                ],
+                color,
+                egui::Stroke::NONE,
+            ));
+            painter.line_segment(
+                [
+                    rect.right_top() + egui::vec2(-3.0, 0.0),
+                    rect.right_bottom() + egui::vec2(-3.0, 0.0),
+                ],
+                stroke,
+            );
+        }
+        ActionIcon::Stop => {
+            painter.rect_filled(rect.shrink(2.0), 1.0, color);
+        }
+        ActionIcon::Next | ActionIcon::Previous => {
+            let next = matches!(icon, ActionIcon::Next);
+            let (outer, inner) = if next {
+                (rect.left(), rect.right())
+            } else {
+                (rect.right(), rect.left())
+            };
+            painter.add(egui::epaint::PathShape::convex_polygon(
+                vec![
+                    egui::pos2(outer, rect.top()),
+                    egui::pos2(outer, rect.bottom()),
+                    egui::pos2(inner, center.y),
+                ],
+                color,
+                egui::Stroke::NONE,
+            ));
+            let x = if next { rect.right() } else { rect.left() };
+            painter.line_segment(
+                [egui::pos2(x, rect.top()), egui::pos2(x, rect.bottom())],
+                stroke,
+            );
+        }
+        ActionIcon::Mouse | ActionIcon::Wheel => {
+            let mouse = egui::Rect::from_center_size(center, egui::vec2(9.0, 14.0));
+            painter.rect_stroke(mouse, 4.0, stroke, egui::StrokeKind::Inside);
+            painter.line_segment(
+                [
+                    center + egui::vec2(0.0, -7.0),
+                    center + egui::vec2(0.0, -2.0),
+                ],
+                stroke,
+            );
+            if matches!(icon, ActionIcon::Wheel) {
+                painter.line_segment(
+                    [
+                        center + egui::vec2(-3.0, -4.0),
+                        center + egui::vec2(3.0, -4.0),
+                    ],
+                    stroke,
+                );
+            }
+        }
+        ActionIcon::Launch => {
+            painter.rect_stroke(rect.shrink(2.0), 1.0, stroke, egui::StrokeKind::Inside);
+            painter.line_segment(
+                [
+                    center + egui::vec2(-3.0, 3.0),
+                    center + egui::vec2(5.0, -5.0),
+                ],
+                stroke,
+            );
+            painter.line(
+                vec![
+                    center + egui::vec2(1.0, -5.0),
+                    center + egui::vec2(5.0, -5.0),
+                    center + egui::vec2(5.0, -1.0),
+                ],
+                stroke,
+            );
+        }
+        ActionIcon::Link => {
+            painter.circle_stroke(center + egui::vec2(-3.0, 0.0), 4.0, stroke);
+            painter.circle_stroke(center + egui::vec2(3.0, 0.0), 4.0, stroke);
+            painter.line_segment(
+                [
+                    center + egui::vec2(-2.0, 0.0),
+                    center + egui::vec2(2.0, 0.0),
+                ],
+                stroke,
+            );
+        }
+        ActionIcon::Terminal => {
+            painter.rect_stroke(rect, 2.0, stroke, egui::StrokeKind::Inside);
+            painter.line(
+                vec![
+                    rect.left_top() + egui::vec2(3.0, 4.0),
+                    rect.left_top() + egui::vec2(6.0, 7.0),
+                    rect.left_top() + egui::vec2(3.0, 10.0),
+                ],
+                stroke,
+            );
+            painter.line_segment(
+                [
+                    rect.left_bottom() + egui::vec2(7.0, -3.0),
+                    rect.right_bottom() + egui::vec2(-3.0, -3.0),
+                ],
+                stroke,
+            );
+        }
+    }
+}
+
 fn action_editor(
     ui: &mut egui::Ui,
     action: &mut Action,
@@ -914,9 +1352,13 @@ fn action_editor(
             .selected_text(action_label(language, action))
             .show_ui(ui, |ui| {
                 let mut option = |ui: &mut egui::Ui, label: &str, value: Action| {
-                    if ui.selectable_label(false, label).clicked() {
-                        *action = value;
-                    }
+                    let icon = action_icon(&value);
+                    ui.horizontal(|ui| {
+                        draw_action_icon(ui, icon);
+                        if ui.selectable_label(false, label).clicked() {
+                            *action = value;
+                        }
+                    });
                 };
                 ui.strong(t("Keyboard"));
                 option(ui, t("Disabled"), Action::None);

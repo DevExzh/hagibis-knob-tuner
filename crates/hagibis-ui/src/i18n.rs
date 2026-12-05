@@ -103,6 +103,53 @@ fn macos_locale() -> Option<String> {
 pub fn tr(language: Language, text: &'static str) -> &'static str {
     let index = language as usize;
     let translations = match text {
+        "Device:" => [
+            "Device:",
+            "设备：",
+            "裝置：",
+            "Appareil :",
+            "Dispositivo:",
+            "デバイス：",
+            "Dispositivo:",
+        ],
+        "Global defaults" => [
+            "Global defaults",
+            "全局默认设置",
+            "全域預設設定",
+            "Valeurs globales par défaut",
+            "Valores globales predeterminados",
+            "グローバルデフォルト",
+            "Padrões globais",
+        ],
+        "Editing this device only. USB connection identity is not a factory-unique serial." => [
+            "Editing this device only. USB connection identity is not a factory-unique serial.",
+            "仅编辑此设备。USB 连接标识不是出厂唯一序列号。",
+            "僅編輯此裝置。USB 連接識別不是出廠唯一序號。",
+            "Modifier uniquement cet appareil. L'identifiant de connexion USB n'est pas un numéro de série unique d'usine.",
+            "Editar solo este dispositivo. La identidad de conexión USB no es un número de serie único de fábrica.",
+            "このデバイスのみを編集します。USB 接続 ID は出荷時の固有シリアルではありません。",
+            "Editar apenas este dispositivo. A identidade da conexão USB não é um número de série único de fábrica.",
+        ],
+        "Select a device to edit its bindings and LED independently. Global defaults apply to unconfigured devices." => {
+            [
+                "Select a device to edit its bindings and LED independently. Global defaults apply to unconfigured devices.",
+                "选择设备以独立编辑其绑定和 LED。未配置的设备使用全局默认设置。",
+                "選擇裝置以獨立編輯其綁定和 LED。未設定的裝置使用全域預設設定。",
+                "Sélectionnez un appareil pour modifier indépendamment ses raccourcis et sa LED. Les valeurs globales par défaut s'appliquent aux appareils non configurés.",
+                "Selecciona un dispositivo para editar sus asignaciones y LED de forma independiente. Los valores globales se aplican a dispositivos sin configurar.",
+                "デバイスを選択して割り当てと LED を個別に編集します。未設定のデバイスにはグローバルデフォルトが適用されます。",
+                "Selecione um dispositivo para editar suas atribuições e LED independentemente. Os padrões globais se aplicam a dispositivos não configurados.",
+            ]
+        }
+        "Select the connected device to create independent settings, or keep global defaults." => [
+            "Select the connected device to create independent settings, or keep global defaults.",
+            "选择已连接的设备以创建设置，或保留全局默认设置。",
+            "選擇已連接的裝置以建立獨立設定，或保留全域預設設定。",
+            "Sélectionnez l'appareil connecté pour créer des paramètres indépendants ou conservez les valeurs globales par défaut.",
+            "Selecciona el dispositivo conectado para crear ajustes independientes o mantener los valores globales predeterminados.",
+            "接続中のデバイスを選択して個別設定を作成するか、グローバルデフォルトを維持します。",
+            "Selecione o dispositivo conectado para criar configurações independentes ou manter os padrões globais.",
+        ],
         "Applications" => [
             "Applications",
             "应用",
@@ -1063,6 +1110,53 @@ pub fn tr(language: Language, text: &'static str) -> &'static str {
             "tmux 非使用時のフォールバック",
             "Ação alternativa sem tmux",
         ],
+        "Status indicator:" => [
+            "Status indicator:",
+            "状态指示：",
+            "狀態指示：",
+            "Indicateur d'état :",
+            "Indicador de estado:",
+            "ステータス表示：",
+            "Indicador de status:",
+        ],
+        "Ready when custom mode is active" => [
+            "Ready when custom mode is active",
+            "自定义模式激活时显示就绪",
+            "自訂模式啟用時顯示就緒",
+            "Prêt lorsque le mode personnalisé est actif",
+            "Listo cuando el modo personalizado está activo",
+            "カスタムモード時に準備完了を表示",
+            "Pronto quando o modo personalizado estiver ativo",
+        ],
+        "Flash on actions and errors" => [
+            "Flash on actions and errors",
+            "操作和错误时闪烁",
+            "操作和錯誤時閃爍",
+            "Clignoter lors des actions et erreurs",
+            "Parpadear con acciones y errores",
+            "アクションとエラー時に点滅",
+            "Piscar em ações e erros",
+        ],
+        "Ready + activity/error flashes" => [
+            "Ready + activity/error flashes",
+            "就绪 + 活动/错误闪烁",
+            "就緒 + 活動/錯誤閃爍",
+            "Prêt + clignotements d'activité/erreur",
+            "Listo + parpadeos de actividad/error",
+            "準備完了＋アクティビティ／エラー点滅",
+            "Pronto + piscadas de atividade/erro",
+        ],
+        "Status patterns use firmware-generated motion: ready breathes slowly, activity orbits, and errors blink. No custom RGB protocol is required." => {
+            [
+                "Status patterns use firmware-generated motion: ready breathes slowly, activity orbits, and errors blink. No custom RGB protocol is required.",
+                "状态灯效由固件生成：就绪时缓慢呼吸，活动时环绕，错误时闪烁，无需自定义 RGB 协议。",
+                "狀態燈效由韌體生成：就緒時緩慢呼吸，活動時環繞，錯誤時閃爍，無需自訂 RGB 協議。",
+                "Les motifs d'état sont générés par le micrologiciel : respiration lente pour prêt, orbite pour l'activité et clignotement pour les erreurs. Aucun protocole RGB personnalisé n'est requis.",
+                "Los patrones de estado se generan en el firmware: respiración lenta para listo, órbita para actividad y parpadeo para errores. No se requiere un protocolo RGB personalizado.",
+                "ステータスパターンはファームウェアが生成します。準備完了はゆっくりした呼吸、アクティビティは周回、エラーは点滅です。カスタム RGB プロトコルは不要です。",
+                "Os padrões de status são gerados pelo firmware: respiração lenta para pronto, órbita para atividade e piscadas para erros. Nenhum protocolo RGB personalizado é necessário.",
+            ]
+        }
         "LED effects" => [
             "LED effects",
             "LED 灯效",
