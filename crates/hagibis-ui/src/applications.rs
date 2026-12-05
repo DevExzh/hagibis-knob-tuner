@@ -9,6 +9,7 @@ use hagibis_core::config::ApplicationProfile;
 enum PickerTarget {
     NewProfile,
     SelectedProfile,
+    LaunchAction,
 }
 
 pub struct ApplicationManager {
@@ -19,6 +20,8 @@ pub struct ApplicationManager {
     icon_receiver: std::sync::mpsc::Receiver<(String, Option<ApplicationIcon>)>,
     search: String,
     picker: Option<PickerTarget>,
+    launch_editor: Option<String>,
+    launch_selection: Option<(String, String)>,
 }
 
 impl ApplicationManager {
@@ -32,11 +35,27 @@ impl ApplicationManager {
             icon_receiver,
             search: String::new(),
             picker: None,
+            launch_editor: None,
+            launch_selection: None,
         }
     }
 
-    pub fn catalog(&self) -> &[ApplicationChoice] {
-        &self.catalog
+    pub fn open_launch_picker(&mut self, editor_id: String) {
+        self.search.clear();
+        self.launch_editor = Some(editor_id);
+        self.picker = Some(PickerTarget::LaunchAction);
+    }
+
+    pub fn take_launch_selection(&mut self, editor_id: &str) -> Option<String> {
+        let target = self
+            .launch_selection
+            .as_ref()
+            .filter(|(id, _)| id == editor_id)
+            .map(|(_, target)| target.clone());
+        if target.is_some() {
+            self.launch_selection = None;
+        }
+        target
     }
 
     pub fn profile_selector(
@@ -255,6 +274,7 @@ impl ApplicationManager {
         egui::Window::new(match target {
             PickerTarget::NewProfile => "Add application profile",
             PickerTarget::SelectedProfile => "Add application to profile",
+            PickerTarget::LaunchAction => "Choose application to launch",
         })
         .id(egui::Id::unique("application-picker"))
         .collapsible(false)
@@ -325,10 +345,18 @@ impl ApplicationManager {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    if ui.button("Add").clicked() {
+                                    if ui
+                                        .button(if matches!(target, PickerTarget::LaunchAction) {
+                                            "Select"
+                                        } else {
+                                            "Add"
+                                        })
+                                        .clicked()
+                                    {
                                         selection = Some((application.clone(), false));
                                     }
-                                    if application.terminal
+                                    if !matches!(target, PickerTarget::LaunchAction)
+                                        && application.terminal
                                         && ui.button("Add + tmux").clicked()
                                     {
                                         selection = Some((application.clone(), true));
@@ -356,6 +384,7 @@ impl ApplicationManager {
         }
         if !open {
             self.picker = None;
+            self.launch_editor = None;
         }
         if let Some((application, tmux)) = selection {
             self.add_application(application, tmux, target, profiles, selected_profile);
@@ -394,6 +423,11 @@ impl ApplicationManager {
                 }
                 if tmux {
                     profile.apply_tmux_preset();
+                }
+            }
+            PickerTarget::LaunchAction => {
+                if let Some(editor) = self.launch_editor.take() {
+                    self.launch_selection = Some((editor, application.launch_target()));
                 }
             }
         }

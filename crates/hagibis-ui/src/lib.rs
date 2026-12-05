@@ -5,7 +5,7 @@ use anyhow::{Result, anyhow};
 use applications::ApplicationManager;
 use effects::EffectPreviews;
 use eframe::egui;
-use hagibis_core::application::{ActiveApplication, ApplicationChoice};
+use hagibis_core::application::ActiveApplication;
 use hagibis_core::config::{
     Action, Bindings, Config, Direction, MouseButton, RotationRule, SpeedBand, TmuxDirection,
     TmuxOperation, config_path,
@@ -249,7 +249,7 @@ impl eframe::App for SettingsApp {
                         format!("profile-{index}"),
                         &mut self.selected_control,
                         &mut self.selected_rotation,
-                        self.applications.catalog(),
+                        &mut self.applications,
                     );
                 } else {
                     bindings_editor(
@@ -258,7 +258,7 @@ impl eframe::App for SettingsApp {
                         "global".into(),
                         &mut self.selected_control,
                         &mut self.selected_rotation,
-                        self.applications.catalog(),
+                        &mut self.applications,
                     );
                 }
                 ui.separator();
@@ -414,7 +414,7 @@ fn bindings_editor(
     prefix: String,
     selected_control: &mut usize,
     selected_rotation: &mut RotationSelection,
-    applications: &[ApplicationChoice],
+    applications: &mut ApplicationManager,
 ) {
     ui.heading("Keys and knob");
     ui.horizontal(|ui| {
@@ -749,7 +749,7 @@ fn pressed_action_editor(
     action: &mut Option<Action>,
     normal: &Action,
     id: String,
-    applications: &[ApplicationChoice],
+    applications: &mut ApplicationManager,
 ) {
     let mut customized = action.is_some();
     ui.horizontal_wrapped(|ui| {
@@ -773,9 +773,14 @@ fn action_editor(
     ui: &mut egui::Ui,
     action: &mut Action,
     id: impl Into<String>,
-    applications: &[ApplicationChoice],
+    applications: &mut ApplicationManager,
 ) {
     let id = id.into();
+    if let Some(target) = applications.take_launch_selection(&id)
+        && let Action::LaunchApplication { target: current } = action
+    {
+        *current = target;
+    }
     ui.horizontal_wrapped(|ui| {
         egui::ComboBox::from_id_salt(&id)
             .selected_text(action.label())
@@ -904,15 +909,9 @@ fn action_editor(
                         .desired_width(190.0)
                         .hint_text("App, bundle ID, or path"),
                 );
-                egui::ComboBox::from_id_salt(format!("{id}-launch-application"))
-                    .selected_text("Choose app")
-                    .show_ui(ui, |ui| {
-                        for application in applications {
-                            if ui.selectable_label(false, &application.name).clicked() {
-                                *target = application.launch_target();
-                            }
-                        }
-                    });
+                if ui.button("Choose application").clicked() {
+                    applications.open_launch_picker(id.clone());
+                }
             }
             Action::OpenUrl { url } => {
                 ui.add(
