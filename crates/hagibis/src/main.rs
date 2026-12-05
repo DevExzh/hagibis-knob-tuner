@@ -32,6 +32,9 @@ enum Command {
     CheckConfig,
     CurrentApp,
     Applications,
+    Icon {
+        path: std::path::PathBuf,
+    },
     SelfCheck,
     Monitor,
     MonitorInput {
@@ -137,6 +140,16 @@ fn main() -> Result<()> {
                 );
             }
         }
+        Command::Icon { path } => {
+            let icon = hagibis_core::application::load_icon(&path)
+                .ok_or_else(|| anyhow::anyhow!("cannot load icon: {}", path.display()))?;
+            println!(
+                "width={} height={} rgba_bytes={}",
+                icon.width,
+                icon.height,
+                icon.rgba.len()
+            );
+        }
         Command::MonitorInput { seconds } => monitor_input(&api, seconds)?,
         Command::MonitorApps { seconds } => monitor_applications(seconds)?,
         Command::SetKey { zone, function } => {
@@ -201,7 +214,7 @@ fn print_line(line: &str) -> Result<()> {
 }
 
 fn self_check() -> Result<()> {
-    use hagibis_core::config::{Action, Direction, RotationRule, SpeedBand};
+    use hagibis_core::config::{Action, Direction, MouseButton, RotationRule, SpeedBand};
     use hagibis_core::mapping::{Control, InputEvent, Mapper};
 
     let mut plaintext = [0_u8; 64];
@@ -234,7 +247,25 @@ fn self_check() -> Result<()> {
     });
     config.bindings.pressed_clockwise = Some(Action::NextTrack);
     config.bindings.pressed_counter_clockwise = Some(Action::PreviousTrack);
+    config.bindings.knob_press = Action::LaunchApplication {
+        target: "com.apple.Terminal".into(),
+    };
+    config.bindings.keys[1] = Action::OpenUrl {
+        url: "https://example.com".into(),
+    };
+    config.bindings.keys[2] = Action::MouseClick {
+        button: MouseButton::Back,
+        clicks: 2,
+    };
+    config.bindings.keys[3] = Action::BrightnessUp;
     config.validate()?;
+    anyhow::ensure!(
+        Action::OpenUrl {
+            url: "file:///tmp/test".into()
+        }
+        .validate()
+        .is_err()
+    );
     let mut mapper = Mapper::default();
     let now = Instant::now();
     anyhow::ensure!(

@@ -393,15 +393,38 @@ pub enum Action {
     PlayPause,
     NextTrack,
     PreviousTrack,
+    MediaStop,
+    BrightnessUp,
+    BrightnessDown,
+    MouseClick {
+        button: MouseButton,
+        clicks: u8,
+    },
     Scroll {
         horizontal: i32,
         vertical: i32,
+    },
+    LaunchApplication {
+        target: String,
+    },
+    OpenUrl {
+        url: String,
     },
     Tmux {
         operation: TmuxOperation,
         #[serde(default)]
         fallback: Option<Box<Action>>,
     },
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub enum MouseButton {
+    #[default]
+    Left,
+    Right,
+    Middle,
+    Back,
+    Forward,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
@@ -444,6 +467,28 @@ impl Action {
                 if !(-120..=120).contains(horizontal) || !(-120..=120).contains(vertical) {
                     bail!("scroll distance must be between -120 and 120");
                 }
+                Ok(())
+            }
+            Self::MouseClick { clicks, .. } => {
+                ensure!(
+                    (1..=3).contains(clicks),
+                    "mouse clicks must be between 1 and 3"
+                );
+                Ok(())
+            }
+            Self::LaunchApplication { target } => {
+                ensure!(
+                    !target.trim().is_empty(),
+                    "application target cannot be empty"
+                );
+                Ok(())
+            }
+            Self::OpenUrl { url } => {
+                let valid = ["http://", "https://"].iter().any(|scheme| {
+                    url.strip_prefix(scheme)
+                        .is_some_and(|address| !address.is_empty())
+                }) && !url.chars().any(char::is_whitespace);
+                ensure!(valid, "URL must be a valid http:// or https:// address");
                 Ok(())
             }
             Self::Tmux { fallback, .. } => {
@@ -505,10 +550,25 @@ impl Action {
             Self::PlayPause => "Play/pause".into(),
             Self::NextTrack => "Next track".into(),
             Self::PreviousTrack => "Previous track".into(),
+            Self::MediaStop => "Media stop".into(),
+            Self::BrightnessUp => "Brightness up".into(),
+            Self::BrightnessDown => "Brightness down".into(),
+            Self::MouseClick { button, clicks } => {
+                let button = match button {
+                    MouseButton::Left => "left",
+                    MouseButton::Right => "right",
+                    MouseButton::Middle => "middle",
+                    MouseButton::Back => "back",
+                    MouseButton::Forward => "forward",
+                };
+                format!("Mouse {button} click ×{clicks}")
+            }
             Self::Scroll {
                 horizontal,
                 vertical,
             } => format!("Scroll ({horizontal}, {vertical})"),
+            Self::LaunchApplication { target } => format!("Launch: {target}"),
+            Self::OpenUrl { url } => format!("Open URL: {url}"),
             Self::Tmux { operation, .. } => match operation {
                 TmuxOperation::SelectPane { direction } => format!(
                     "tmux: {} pane",

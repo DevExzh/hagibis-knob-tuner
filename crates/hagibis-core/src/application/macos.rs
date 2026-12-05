@@ -1,4 +1,4 @@
-use super::{ActiveApplication, ApplicationChoice};
+use super::{ActiveApplication, ApplicationChoice, ApplicationIcon, decode_icon};
 use std::ffi::{CStr, CString, c_void};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -104,6 +104,7 @@ fn collect_bundles(directory: &Path, depth: u8, bundles: &mut Vec<PathBuf>) {
 
 fn application_from_bundle(path: &Path) -> Option<ApplicationChoice> {
     let name = path.file_stem()?.to_string_lossy().into_owned();
+    let icon_source = path.to_path_buf();
     let path = CString::new(path.as_os_str().as_bytes()).ok()?;
     unsafe {
         let path_string =
@@ -134,7 +135,9 @@ fn application_from_bundle(path: &Path) -> Option<ApplicationChoice> {
             if !executable_url.is_null() {
                 CFRelease(executable_url);
             }
-            Some(ApplicationChoice::new(name.clone(), executable, bundle_id))
+            let mut application = ApplicationChoice::new(name.clone(), executable, bundle_id);
+            application.icon_source = Some(icon_source);
+            Some(application)
         };
         if !bundle.is_null() {
             CFRelease(bundle);
@@ -144,6 +147,122 @@ fn application_from_bundle(path: &Path) -> Option<ApplicationChoice> {
         }
         CFRelease(path_string);
         Some(result.unwrap_or_else(|| ApplicationChoice::new(name, String::new(), None)))
+    }
+}
+
+pub fn load_icon(source: &Path) -> Option<ApplicationIcon> {
+    static NEXT_TEMP_DIRECTORY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let source = source
+        .ancestors()
+        .find(|path| path.extension().is_some_and(|extension| extension == "app"))
+        .unwrap_or(source);
+    let sequence = NEXT_TEMP_DIRECTORY.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let directory =
+        std::env::temp_dir().join(format!("hagibis-icon-{}-{sequence}", std::process::id()));
+    std::fs::create_dir(&directory).ok()?;
+    let result = (|| {
+        if let Some(icon) = bundled_icon(source) {
+            let output = directory.join("icon.png");
+            let mut converted = std::process::Command::new("sips");
+            converted
+                .args(["-s", "format", "png"])
+                .arg(icon)
+                .arg("--out")
+                .arg(&output);
+            if command_succeeds(&mut converted, 2)
+                && let Some(icon) = std::fs::read(&output)
+                    .ok()
+                    .and_then(|bytes| decode_icon(&bytes))
+            {
+                return Some(icon);
+            }
+        }
+        let file_name = source.file_name()?.to_string_lossy();
+        let output = directory.join(format!("{file_name}.png"));
+        let mut thumbnail = std::process::Command::new("qlmanage");
+        thumbnail
+            .arg("-t")
+            .arg("-s")
+            .arg("96")
+            .arg("-o")
+            .arg(&directory)
+            .arg(source);
+        if !command_succeeds(&mut thumbnail, 3) {
+            return None;
+        }
+        decode_icon(&std::fs::read(output).ok()?)
+    })();
+    let _ = std::fs::remove_dir_all(directory);
+    result
+}
+
+fn bundled_icon(source: &Path) -> Option<PathBuf> {
+    if source
+        .extension()
+        .is_some_and(|extension| extension == "icns")
+    {
+        return Some(source.to_path_buf());
+    }
+    let resources = source.join("Contents/Resources");
+    let plist = source.join("Contents/Info.plist");
+    for key in ["CFBundleIconFile", "CFBundleIconName"] {
+        let output = std::process::Command::new("plutil")
+            .args(["-extract", key, "raw", "-o", "-"])
+            .arg(&plist)
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            continue;
+        }
+        let name = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+        if name.is_empty() {
+            continue;
+        }
+        let mut path = resources.join(name);
+        if path.extension().is_none() {
+            path.set_extension("icns");
+        }
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    let mut icons: Vec<PathBuf> = std::fs::read_dir(resources)
+        .ok()?
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| {
+            path.extension()
+                .is_some_and(|extension| extension == "icns")
+        })
+        .collect();
+    icons.sort();
+    icons.into_iter().next()
+}
+
+fn command_succeeds(command: &mut std::process::Command, seconds: u64) -> bool {
+    use std::process::Stdio;
+    use std::time::{Duration, Instant};
+    let Ok(mut child) = command.stdout(Stdio::null()).stderr(Stdio::null()).spawn() else {
+        return false;
+    };
+    let deadline = Instant::now() + Duration::from_secs(seconds);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return status.success(),
+            Ok(None) if Instant::now() < deadline => {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return false;
+            }
+        }
     }
 }
 

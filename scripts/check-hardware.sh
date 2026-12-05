@@ -13,9 +13,9 @@ esac
 
 mode=${1:-all}
 case "$mode" in
-    all | two-key | pressed-knob | pressed-actions | led | led-software | led-modes | storage | app-profiles | terminal-tmux | app-fallback) ;;
+    all | two-key | pressed-knob | pressed-actions | action-tools | led | led-software | led-modes | storage | app-profiles | terminal-tmux | app-fallback) ;;
     *)
-        printf 'Usage: %s [all|two-key|pressed-knob|pressed-actions|led|led-software|led-modes|storage|app-profiles|terminal-tmux|app-fallback]\n' "$0" >&2
+        printf 'Usage: %s [all|two-key|pressed-knob|pressed-actions|action-tools|led|led-software|led-modes|storage|app-profiles|terminal-tmux|app-fallback]\n' "$0" >&2
         exit 2
         ;;
 esac
@@ -31,6 +31,22 @@ if [[ "$mode" == terminal-tmux ]]; then
     test_app_name='Terminal'
     test_profile_name='Terminal + tmux'
     test_profile_applications='["com.apple.Terminal", "Terminal"]'
+fi
+
+key1_test_action='{ Scroll = { horizontal = 0, vertical = 0 } }'
+key2_test_action='{ Scroll = { horizontal = 0, vertical = 0 } }'
+key3_test_action='{ Scroll = { horizontal = 0, vertical = 0 } }'
+key4_test_action='{ Scroll = { horizontal = 0, vertical = 0 } }'
+knob_press_test_action='{ Scroll = { horizontal = 0, vertical = 0 } }'
+clockwise_test_action='{ Scroll = { horizontal = 0, vertical = 0 } }'
+counter_clockwise_test_action='{ Scroll = { horizontal = 0, vertical = 0 } }'
+if [[ "$mode" == action-tools ]]; then
+    key1_test_action='{ LaunchApplication = { target = "com.apple.Terminal" } }'
+    key2_test_action='"BrightnessUp"'
+    key3_test_action='"BrightnessDown"'
+    key4_test_action='{ MouseClick = { button = "Right", clicks = 1 } }'
+    clockwise_test_action='{ Scroll = { horizontal = 0, vertical = 20 } }'
+    counter_clockwise_test_action='{ Scroll = { horizontal = 0, vertical = -20 } }'
 fi
 
 if pgrep -fl '/Applications/Hagibis.app/' || pgrep -fl 'target/release/hagibis'; then
@@ -538,17 +554,17 @@ trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM HUP
 
-cat > "$config" <<'EOF'
+cat > "$config" <<EOF
 format_version = 1
 keys = [
-    { Scroll = { horizontal = 0, vertical = 0 } },
-    { Scroll = { horizontal = 0, vertical = 0 } },
-    { Scroll = { horizontal = 0, vertical = 0 } },
-    { Scroll = { horizontal = 0, vertical = 0 } },
+    $key1_test_action,
+    $key2_test_action,
+    $key3_test_action,
+    $key4_test_action,
 ]
-knob_press = { Scroll = { horizontal = 0, vertical = 0 } }
-clockwise = { Scroll = { horizontal = 0, vertical = 0 } }
-counter_clockwise = { Scroll = { horizontal = 0, vertical = 0 } }
+knob_press = $knob_press_test_action
+clockwise = $clockwise_test_action
+counter_clockwise = $counter_clockwise_test_action
 EOF
 
 if [[ "$mode" == pressed-actions ]]; then
@@ -648,6 +664,9 @@ else
     if [[ "$mode" == app-profiles || "$mode" == terminal-tmux ]]; then
         printf '%s actions control only the isolated tmux session; other apps use harmless test actions.\n' "$test_app_name"
         printf 'You will switch between the test tmux window, another app, and this script.\n'
+    elif [[ "$mode" == action-tools ]]; then
+        printf 'This test launches Terminal, raises then restores brightness, and tests a right click and wheel scrolling.\n'
+        printf 'No URLs are opened and no files are changed. Device assignments are restored on exit.\n'
     elif [[ "$mode" == app-fallback ]]; then
         printf 'The non-Ghostty action is a zero-distance scroll: no visible effect is expected.\n'
         printf 'The test verifies the foreground app and global binding in the driver log.\n'
@@ -722,6 +741,20 @@ if start_driver; then
     if [[ "$mode" == pressed-actions ]] && ! "$aborted"; then
         check_action 'Direct pressed clockwise binding' 'Hold the knob down, rotate clockwise one detent, then release the knob.' 'slow pressed clockwise rotation ×1: Scroll (0, 0)' 8 || true
         if ! "$aborted"; then check_action 'Direct pressed counterclockwise binding' 'Hold the knob down, rotate counterclockwise one detent, then release the knob.' 'slow pressed counterclockwise rotation ×1: Scroll (0, 0)' 7 || true; fi
+    fi
+    if [[ "$mode" == action-tools ]] && ! "$aborted"; then
+        check_action 'Launch application' 'Press the top-left hub key once.' 'key 1 ×1: Launch: com.apple.Terminal' 1 \
+            'Did Terminal launch or become active?' || true
+        if ! "$aborted"; then check_action 'Brightness up' 'Press the bottom-left hub key once.' 'key 2 ×1: Brightness up' 2 \
+            'Did the display brightness increase?' || true; fi
+        if ! "$aborted"; then check_action 'Brightness down (restore)' 'Press the bottom-right hub key once.' 'key 3 ×1: Brightness down' 3 \
+            'Did the display brightness return to its previous level?' || true; fi
+        if ! "$aborted"; then check_action 'Mouse right click' 'In Terminal, move the pointer over its content, then press the top-right hub key once.' 'key 4 ×1: Mouse right click ×1' 4 \
+            'Did a right-click context menu appear?' || true; fi
+        if ! "$aborted"; then check_action 'Mouse wheel down' 'Dismiss the menu. Use a scrollable Terminal/document view, wait two seconds, then rotate clockwise one detent.' 'slow rotation ×1: Scroll (0, 20)' 6 \
+            'Did the view scroll?' || true; fi
+        if ! "$aborted"; then check_action 'Mouse wheel up' 'Wait two seconds, then rotate counterclockwise one detent.' 'slow rotation ×1: Scroll (0, -20)' 5 \
+            'Did the view scroll back?' || true; fi
     fi
     if [[ "$mode" == app-profiles || "$mode" == terminal-tmux ]] && ! "$aborted"; then
         check_app_profiles

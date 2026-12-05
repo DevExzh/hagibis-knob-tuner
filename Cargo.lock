@@ -1472,6 +1472,7 @@ dependencies = [
  "enigo",
  "evdev",
  "hidapi",
+ "image",
  "libc",
  "serde",
  "toml",

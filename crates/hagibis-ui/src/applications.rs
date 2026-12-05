@@ -1,6 +1,7 @@
 use eframe::egui;
 use hagibis_core::application::{
-    ActiveApplication, ApplicationChoice, available, is_terminal_identifier,
+    ActiveApplication, ApplicationChoice, ApplicationIcon, available, is_terminal_identifier,
+    load_icon,
 };
 use hagibis_core::config::ApplicationProfile;
 
@@ -12,17 +13,30 @@ enum PickerTarget {
 
 pub struct ApplicationManager {
     catalog: Vec<ApplicationChoice>,
+    icons: std::collections::HashMap<String, Option<egui::TextureHandle>>,
+    icon_pending: std::collections::HashSet<String>,
+    icon_sender: std::sync::mpsc::Sender<(String, Option<ApplicationIcon>)>,
+    icon_receiver: std::sync::mpsc::Receiver<(String, Option<ApplicationIcon>)>,
     search: String,
     picker: Option<PickerTarget>,
 }
 
 impl ApplicationManager {
     pub fn new() -> Self {
+        let (icon_sender, icon_receiver) = std::sync::mpsc::channel();
         Self {
             catalog: available(),
+            icons: std::collections::HashMap::new(),
+            icon_pending: std::collections::HashSet::new(),
+            icon_sender,
+            icon_receiver,
             search: String::new(),
             picker: None,
         }
+    }
+
+    pub fn catalog(&self) -> &[ApplicationChoice] {
+        &self.catalog
     }
 
     pub fn profile_selector(
@@ -31,6 +45,7 @@ impl ApplicationManager {
         profiles: &mut Vec<ApplicationProfile>,
         selected_profile: &mut Option<usize>,
     ) {
+        self.poll_icons(ui.ctx());
         if selected_profile.is_some_and(|index| index >= profiles.len()) {
             *selected_profile = None;
         }
@@ -43,6 +58,7 @@ impl ApplicationManager {
                         ui,
                         "All apps",
                         "Global rules",
+                        None,
                         "ALL",
                         selected_profile.is_none(),
                         true,
@@ -65,10 +81,15 @@ impl ApplicationManager {
                         } else {
                             "Application"
                         };
+                        let application = self.application_for_profile(profile).cloned();
+                        let icon = application
+                            .as_ref()
+                            .and_then(|application| self.icon(ui.ctx(), application));
                         if application_card(
                             ui,
                             &profile.name,
                             subtitle,
+                            icon.as_ref(),
                             &initial,
                             *selected_profile == Some(index),
                             profile.enabled,
@@ -78,8 +99,16 @@ impl ApplicationManager {
                             *selected_profile = Some(index);
                         }
                     }
-                    if application_card(ui, "Add application", "New profile", "+", false, true)
-                        .clicked()
+                    if application_card(
+                        ui,
+                        "Add application",
+                        "New profile",
+                        None,
+                        "+",
+                        false,
+                        true,
+                    )
+                    .clicked()
                     {
                         self.search.clear();
                         self.picker = Some(PickerTarget::NewProfile);
@@ -128,8 +157,18 @@ impl ApplicationManager {
             ui.label("Apply these rules to:");
             ui.horizontal_wrapped(|ui| {
                 for (match_index, identifier) in profile.applications.iter().enumerate() {
+                    let application = self.application(identifier).cloned();
+                    let icon = application
+                        .as_ref()
+                        .and_then(|application| self.icon(ui.ctx(), application));
                     ui.group(|ui| {
                         ui.horizontal(|ui| {
+                            if let Some(icon) = icon {
+                                ui.add(
+                                    egui::Image::new(&icon)
+                                        .fit_to_exact_size(egui::Vec2::splat(18.0)),
+                                );
+                            }
                             ui.label(self.display_name(identifier));
                             if ui
                                 .add_enabled(
@@ -205,6 +244,7 @@ impl ApplicationManager {
         selected_profile: &mut Option<usize>,
         active_application: Option<&ActiveApplication>,
     ) {
+        self.poll_icons(context);
         self.merge_foreground(active_application);
         let Some(target) = self.picker else {
             return;
@@ -245,7 +285,7 @@ impl ApplicationManager {
             }
             ui.separator();
             let search = self.search.trim().to_lowercase();
-            let matches: Vec<&ApplicationChoice> = self
+            let matches: Vec<ApplicationChoice> = self
                 .catalog
                 .iter()
                 .filter(|application| {
@@ -255,16 +295,24 @@ impl ApplicationManager {
                         || application.executable.to_lowercase().contains(&search)
                 })
                 .take(100)
+                .cloned()
                 .collect();
+            if matches.is_empty() {
+                ui.label("No matching applications");
+            }
             egui::ScrollArea::vertical()
                 .max_height(360.0)
                 .auto_shrink([false, false])
-                .show(ui, |ui| {
-                    if matches.is_empty() {
-                        ui.label("No matching applications");
-                    }
-                    for application in matches {
+                .show_rows(ui, 52.0, matches.len(), |ui, range| {
+                    for application in &matches[range] {
+                        let icon = self.icon(ui.ctx(), application);
                         ui.horizontal(|ui| {
+                            if let Some(icon) = icon {
+                                ui.add(
+                                    egui::Image::new(&icon)
+                                        .fit_to_exact_size(egui::Vec2::splat(32.0)),
+                                );
+                            }
                             ui.vertical(|ui| {
                                 ui.horizontal(|ui| {
                                     ui.strong(&application.name);
@@ -303,6 +351,7 @@ impl ApplicationManager {
         });
         if refresh {
             self.catalog = available();
+            self.icons.clear();
             self.merge_foreground(active_application);
         }
         if !open {
@@ -367,10 +416,62 @@ impl ApplicationManager {
         }
     }
 
-    fn display_name(&self, identifier: &str) -> String {
+    fn application(&self, identifier: &str) -> Option<&ApplicationChoice> {
         self.catalog
             .iter()
             .find(|application| application.identifier.eq_ignore_ascii_case(identifier))
+    }
+
+    fn application_for_profile(&self, profile: &ApplicationProfile) -> Option<&ApplicationChoice> {
+        profile
+            .applications
+            .iter()
+            .find_map(|identifier| self.application(identifier))
+    }
+
+    fn icon(
+        &mut self,
+        _context: &egui::Context,
+        application: &ApplicationChoice,
+    ) -> Option<egui::TextureHandle> {
+        let key = application.identifier.to_lowercase();
+        if let Some(texture) = self.icons.get(&key) {
+            return texture.clone();
+        }
+        let Some(source) = application.icon_source.clone() else {
+            self.icons.insert(key, None);
+            return None;
+        };
+        if self.icon_pending.insert(key.clone()) {
+            let sender = self.icon_sender.clone();
+            std::thread::spawn(move || {
+                let icon = load_icon(&source);
+                let _ = sender.send((key, icon));
+            });
+        }
+        None
+    }
+
+    fn poll_icons(&mut self, context: &egui::Context) {
+        while let Ok((key, icon)) = self.icon_receiver.try_recv() {
+            self.icon_pending.remove(&key);
+            let texture = icon.map(|icon| {
+                let image = egui::ColorImage::from_rgba_unmultiplied(
+                    [icon.width as usize, icon.height as usize],
+                    &icon.rgba,
+                );
+                context.load_texture(
+                    format!("application-icon-{key}"),
+                    image,
+                    egui::TextureOptions::LINEAR,
+                )
+            });
+            self.icons.insert(key, texture);
+        }
+    }
+
+    fn display_name(&self, identifier: &str) -> String {
+        self.application(identifier)
             .map(|application| application.name.clone())
             .unwrap_or_else(|| identifier.to_owned())
     }
@@ -380,7 +481,8 @@ fn application_card(
     ui: &mut egui::Ui,
     name: &str,
     subtitle: &str,
-    icon: &str,
+    icon: Option<&egui::TextureHandle>,
+    fallback: &str,
     selected: bool,
     enabled: bool,
 ) -> egui::Response {
@@ -408,14 +510,23 @@ fn application_card(
     }
     let icon_center = response.rect.left_center() + egui::vec2(27.0, 0.0);
     painter.circle_filled(icon_center, 18.0, egui::Color32::from_black_alpha(70));
-    painter.circle_stroke(icon_center, 18.0, egui::Stroke::new(1.0, foreground));
-    painter.text(
-        icon_center,
-        egui::Align2::CENTER_CENTER,
-        if icon == "ALL" { "ALL" } else { icon },
-        egui::FontId::proportional(if icon == "ALL" { 9.0 } else { 18.0 }),
-        foreground,
-    );
+    if let Some(icon) = icon {
+        painter.image(
+            icon.id(),
+            egui::Rect::from_center_size(icon_center, egui::Vec2::splat(32.0)),
+            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            egui::Color32::WHITE,
+        );
+    } else {
+        painter.circle_stroke(icon_center, 18.0, egui::Stroke::new(1.0, foreground));
+        painter.text(
+            icon_center,
+            egui::Align2::CENTER_CENTER,
+            fallback,
+            egui::FontId::proportional(if fallback == "ALL" { 9.0 } else { 18.0 }),
+            foreground,
+        );
+    }
     let mut shortened: String = name.chars().take(15).collect();
     if name.chars().count() > 15 {
         shortened.push('…');

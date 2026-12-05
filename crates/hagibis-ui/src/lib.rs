@@ -5,10 +5,10 @@ use anyhow::{Result, anyhow};
 use applications::ApplicationManager;
 use effects::EffectPreviews;
 use eframe::egui;
-use hagibis_core::application::ActiveApplication;
+use hagibis_core::application::{ActiveApplication, ApplicationChoice};
 use hagibis_core::config::{
-    Action, Bindings, Config, Direction, RotationRule, SpeedBand, TmuxDirection, TmuxOperation,
-    config_path,
+    Action, Bindings, Config, Direction, MouseButton, RotationRule, SpeedBand, TmuxDirection,
+    TmuxOperation, config_path,
 };
 use hagibis_core::runtime::{Driver, RuntimeEvent};
 use std::collections::VecDeque;
@@ -249,6 +249,7 @@ impl eframe::App for SettingsApp {
                         format!("profile-{index}"),
                         &mut self.selected_control,
                         &mut self.selected_rotation,
+                        self.applications.catalog(),
                     );
                 } else {
                     bindings_editor(
@@ -257,6 +258,7 @@ impl eframe::App for SettingsApp {
                         "global".into(),
                         &mut self.selected_control,
                         &mut self.selected_rotation,
+                        self.applications.catalog(),
                     );
                 }
                 ui.separator();
@@ -412,6 +414,7 @@ fn bindings_editor(
     prefix: String,
     selected_control: &mut usize,
     selected_rotation: &mut RotationSelection,
+    applications: &[ApplicationChoice],
 ) {
     ui.heading("Keys and knob");
     ui.horizontal(|ui| {
@@ -428,7 +431,12 @@ fn bindings_editor(
             } else {
                 &mut bindings.keys[*selected_control]
             };
-            action_editor(ui, action, format!("{prefix}-control-{selected_control}"));
+            action_editor(
+                ui,
+                action,
+                format!("{prefix}-control-{selected_control}"),
+                applications,
+            );
             ui.small("Click a device key or the center knob to edit its action.");
         });
     });
@@ -439,13 +447,19 @@ fn bindings_editor(
         ui.label(selected_rotation_name(*selected_rotation));
         match (selected_rotation.pressed, selected_rotation.direction) {
             (false, Direction::Clockwise) => {
-                action_editor(ui, &mut bindings.clockwise, format!("{prefix}-clockwise"));
+                action_editor(
+                    ui,
+                    &mut bindings.clockwise,
+                    format!("{prefix}-clockwise"),
+                    applications,
+                );
             }
             (false, Direction::CounterClockwise) => {
                 action_editor(
                     ui,
                     &mut bindings.counter_clockwise,
                     format!("{prefix}-counter-clockwise"),
+                    applications,
                 );
             }
             (true, Direction::Clockwise) => pressed_action_editor(
@@ -453,12 +467,14 @@ fn bindings_editor(
                 &mut bindings.pressed_clockwise,
                 &bindings.clockwise,
                 format!("{prefix}-pressed-clockwise"),
+                applications,
             ),
             (true, Direction::CounterClockwise) => pressed_action_editor(
                 ui,
                 &mut bindings.pressed_counter_clockwise,
                 &bindings.counter_clockwise,
                 format!("{prefix}-pressed-counter-clockwise"),
+                applications,
             ),
         }
     });
@@ -535,6 +551,7 @@ fn bindings_editor(
                 ui,
                 &mut rule.action,
                 format!("{prefix}-rule-action-{index}"),
+                applications,
             );
             let mut override_repeat = rule.repeat.is_some();
             ui.horizontal(|ui| {
@@ -732,6 +749,7 @@ fn pressed_action_editor(
     action: &mut Option<Action>,
     normal: &Action,
     id: String,
+    applications: &[ApplicationChoice],
 ) {
     let mut customized = action.is_some();
     ui.horizontal_wrapped(|ui| {
@@ -746,45 +764,92 @@ fn pressed_action_editor(
         }
     });
     if let Some(action) = action {
-        action_editor(ui, action, id);
+        action_editor(ui, action, id, applications);
         ui.small("Choose Disabled to suppress this pressed gesture, or enable an advanced rule below for chords and speed-specific actions.");
     }
 }
 
-fn action_editor(ui: &mut egui::Ui, action: &mut Action, id: impl Into<String>) {
+fn action_editor(
+    ui: &mut egui::Ui,
+    action: &mut Action,
+    id: impl Into<String>,
+    applications: &[ApplicationChoice],
+) {
     let id = id.into();
     ui.horizontal_wrapped(|ui| {
         egui::ComboBox::from_id_salt(&id)
             .selected_text(action.label())
             .show_ui(ui, |ui| {
-                for (label, value) in [
-                    ("Disabled", Action::None),
-                    ("Keystroke", Action::keystroke("A")),
-                    ("Volume up", Action::VolumeUp),
-                    ("Volume down", Action::VolumeDown),
-                    ("Mute", Action::Mute),
-                    ("Play/pause", Action::PlayPause),
-                    ("Next track", Action::NextTrack),
-                    ("Previous track", Action::PreviousTrack),
-                    (
-                        "Scroll",
-                        Action::Scroll {
-                            horizontal: 0,
-                            vertical: 1,
-                        },
-                    ),
-                    (
-                        "tmux command",
-                        Action::Tmux {
-                            operation: TmuxOperation::NextWindow,
-                            fallback: None,
-                        },
-                    ),
-                ] {
+                let mut option = |ui: &mut egui::Ui, label: &str, value: Action| {
                     if ui.selectable_label(false, label).clicked() {
                         *action = value;
                     }
-                }
+                };
+                ui.strong("Keyboard");
+                option(ui, "Disabled", Action::None);
+                option(ui, "Keystroke / key combination", Action::keystroke("A"));
+                ui.separator();
+                ui.strong("Display and media");
+                option(ui, "Brightness up", Action::BrightnessUp);
+                option(ui, "Brightness down", Action::BrightnessDown);
+                option(ui, "Volume up", Action::VolumeUp);
+                option(ui, "Volume down", Action::VolumeDown);
+                option(ui, "Mute", Action::Mute);
+                option(ui, "Play/pause", Action::PlayPause);
+                option(
+                    ui,
+                    if cfg!(target_os = "macos") {
+                        "Media stop (Windows/Linux)"
+                    } else {
+                        "Media stop"
+                    },
+                    Action::MediaStop,
+                );
+                option(ui, "Next track", Action::NextTrack);
+                option(ui, "Previous track", Action::PreviousTrack);
+                ui.separator();
+                ui.strong("Mouse");
+                option(
+                    ui,
+                    "Mouse click",
+                    Action::MouseClick {
+                        button: MouseButton::Left,
+                        clicks: 1,
+                    },
+                );
+                option(
+                    ui,
+                    "Mouse wheel / scrolling",
+                    Action::Scroll {
+                        horizontal: 0,
+                        vertical: 1,
+                    },
+                );
+                ui.separator();
+                ui.strong("Applications and links");
+                option(
+                    ui,
+                    "Launch application",
+                    Action::LaunchApplication {
+                        target: String::new(),
+                    },
+                );
+                option(
+                    ui,
+                    "Open URL",
+                    Action::OpenUrl {
+                        url: "https://".into(),
+                    },
+                );
+                ui.separator();
+                option(
+                    ui,
+                    "tmux command",
+                    Action::Tmux {
+                        operation: TmuxOperation::NextWindow,
+                        fallback: None,
+                    },
+                );
             });
         match action {
             Action::Keystroke {
@@ -809,6 +874,51 @@ fn action_editor(ui: &mut egui::Ui, action: &mut Action, id: impl Into<String>) 
                     } else {
                         "Super"
                     },
+                );
+            }
+            Action::MouseClick { button, clicks } => {
+                egui::ComboBox::from_id_salt(format!("{id}-mouse-button"))
+                    .selected_text(match button {
+                        MouseButton::Left => "Left",
+                        MouseButton::Right => "Right",
+                        MouseButton::Middle => "Middle",
+                        MouseButton::Back => "Back",
+                        MouseButton::Forward => "Forward",
+                    })
+                    .show_ui(ui, |ui| {
+                        for (label, value) in [
+                            ("Left", MouseButton::Left),
+                            ("Right", MouseButton::Right),
+                            ("Middle", MouseButton::Middle),
+                            ("Back", MouseButton::Back),
+                            ("Forward", MouseButton::Forward),
+                        ] {
+                            ui.selectable_value(button, value, label);
+                        }
+                    });
+                ui.add(egui::DragValue::new(clicks).range(1..=3).suffix(" clicks"));
+            }
+            Action::LaunchApplication { target } => {
+                ui.add(
+                    egui::TextEdit::singleline(target)
+                        .desired_width(190.0)
+                        .hint_text("App, bundle ID, or path"),
+                );
+                egui::ComboBox::from_id_salt(format!("{id}-launch-application"))
+                    .selected_text("Choose app")
+                    .show_ui(ui, |ui| {
+                        for application in applications {
+                            if ui.selectable_label(false, &application.name).clicked() {
+                                *target = application.launch_target();
+                            }
+                        }
+                    });
+            }
+            Action::OpenUrl { url } => {
+                ui.add(
+                    egui::TextEdit::singleline(url)
+                        .desired_width(250.0)
+                        .hint_text("https://example.com"),
                 );
             }
             Action::Scroll {
@@ -877,7 +987,12 @@ fn action_editor(ui: &mut egui::Ui, action: &mut Action, id: impl Into<String>) 
                     *fallback = has_fallback.then(|| Box::new(Action::None));
                 }
                 if let Some(fallback) = fallback {
-                    action_editor(ui, fallback.as_mut(), format!("{id}-fallback"));
+                    action_editor(
+                        ui,
+                        fallback.as_mut(),
+                        format!("{id}-fallback"),
+                        applications,
+                    );
                 }
             }
             _ => {}

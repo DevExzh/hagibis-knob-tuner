@@ -17,6 +17,13 @@ pub struct ApplicationChoice {
     pub identifier: String,
     pub executable: String,
     pub terminal: bool,
+    pub icon_source: Option<std::path::PathBuf>,
+}
+
+pub struct ApplicationIcon {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
 }
 
 impl ApplicationChoice {
@@ -31,11 +38,25 @@ impl ApplicationChoice {
             })
             .unwrap_or_else(|| name.clone());
         let terminal = is_terminal_identifier(&format!("{} {} {}", name, executable, identifier));
+        let icon_source = (!executable.is_empty()).then(|| std::path::PathBuf::from(&executable));
         Self {
             name,
             identifier,
             executable,
             terminal,
+            icon_source,
+        }
+    }
+
+    pub fn launch_target(&self) -> String {
+        if self.executable.contains(['/', '\\']) {
+            self.executable.clone()
+        } else if self.identifier.contains('.') {
+            self.identifier.clone()
+        } else if !self.executable.is_empty() {
+            self.executable.clone()
+        } else {
+            self.identifier.clone()
         }
     }
 }
@@ -48,6 +69,17 @@ impl From<&ActiveApplication> for ApplicationChoice {
             application.bundle_id.clone(),
         )
     }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn decode_icon(bytes: &[u8]) -> Option<ApplicationIcon> {
+    let image = image::load_from_memory(bytes).ok()?.into_rgba8();
+    let image = image::imageops::thumbnail(&image, 96, 96);
+    Some(ApplicationIcon {
+        width: image.width(),
+        height: image.height(),
+        rgba: image.into_raw(),
+    })
 }
 
 pub fn is_terminal_identifier(identifier: &str) -> bool {
@@ -127,17 +159,17 @@ pub fn spawn(shared: Weak<Shared>) -> std::io::Result<()> {
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
-pub use macos::{current, discover};
+pub use macos::{current, discover, load_icon};
 
 #[cfg(target_os = "windows")]
 mod windows;
 #[cfg(target_os = "windows")]
-pub use windows::{current, discover};
+pub use windows::{current, discover, load_icon};
 
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
-pub use linux::{current, discover};
+pub use linux::{current, discover, load_icon};
 
 #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 pub fn current() -> Option<ActiveApplication> {
@@ -147,4 +179,9 @@ pub fn current() -> Option<ActiveApplication> {
 #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 pub fn discover() -> Vec<ApplicationChoice> {
     Vec::new()
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+pub fn load_icon(_source: &std::path::Path) -> Option<ApplicationIcon> {
+    None
 }

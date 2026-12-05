@@ -1,4 +1,4 @@
-use super::{ActiveApplication, ApplicationChoice};
+use super::{ActiveApplication, ApplicationChoice, ApplicationIcon, decode_icon};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use x11rb::connection::Connection;
@@ -47,6 +47,7 @@ fn desktop_application(path: &Path) -> Option<ApplicationChoice> {
     let mut name = None;
     let mut executable = None;
     let mut fallback_executable = None;
+    let mut icon = None;
     let mut hidden = false;
     for line in contents.lines() {
         let line = line.trim();
@@ -64,6 +65,7 @@ fn desktop_application(path: &Path) -> Option<ApplicationChoice> {
             "Name" => name = Some(value.to_owned()),
             "Exec" => executable = desktop_executable(value),
             "TryExec" => fallback_executable = desktop_executable(value),
+            "Icon" => icon = Some(value.to_owned()),
             "NoDisplay" | "Hidden" if value == "true" => hidden = true,
             _ => {}
         }
@@ -72,7 +74,40 @@ fn desktop_application(path: &Path) -> Option<ApplicationChoice> {
         return None;
     }
     let executable = executable.or(fallback_executable)?;
-    Some(ApplicationChoice::new(name?, executable, None))
+    let mut application = ApplicationChoice::new(name?, executable, None);
+    application.icon_source = icon.and_then(|icon| resolve_icon(&icon));
+    Some(application)
+}
+
+fn resolve_icon(icon: &str) -> Option<PathBuf> {
+    let path = Path::new(icon);
+    if path.is_absolute() {
+        return path.is_file().then(|| path.to_path_buf());
+    }
+    let file_name = if path.extension().is_some() {
+        icon.to_owned()
+    } else {
+        format!("{icon}.png")
+    };
+    for directory in [
+        "/usr/share/icons/hicolor/96x96/apps",
+        "/usr/share/icons/hicolor/64x64/apps",
+        "/usr/share/icons/hicolor/48x48/apps",
+        "/usr/share/icons/hicolor/128x128/apps",
+        "/usr/share/icons/hicolor/256x256/apps",
+        "/usr/local/share/icons/hicolor/96x96/apps",
+        "/usr/share/pixmaps",
+    ] {
+        let path = Path::new(directory).join(&file_name);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    None
+}
+
+pub fn load_icon(source: &Path) -> Option<ApplicationIcon> {
+    decode_icon(&std::fs::read(source).ok()?)
 }
 
 fn desktop_executable(command: &str) -> Option<String> {

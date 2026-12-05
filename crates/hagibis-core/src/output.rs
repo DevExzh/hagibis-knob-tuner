@@ -1,7 +1,7 @@
-use crate::config::{Action, TmuxDirection, TmuxOperation};
+use crate::config::{Action, MouseButton, TmuxDirection, TmuxOperation};
 use crate::mapping::Effect;
 use anyhow::{Context, Result, bail, ensure};
-use enigo::{Axis, Direction as ClickDirection, Enigo, Key, Keyboard, Mouse};
+use enigo::{Axis, Button, Direction as ClickDirection, Enigo, Key, Keyboard, Mouse};
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -100,6 +100,42 @@ fn execute_once(enigo: &mut Enigo, action: &Action) -> Result<Outcome> {
             enigo.key(Key::MediaPrevTrack, ClickDirection::Click)?;
             Ok(Outcome::Emitted)
         }
+        Action::MediaStop => {
+            #[cfg(target_os = "macos")]
+            {
+                Ok(Outcome::Skipped(
+                    "macOS has no standard system-wide media-stop key".into(),
+                ))
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                enigo.key(Key::MediaStop, ClickDirection::Click)?;
+                Ok(Outcome::Emitted)
+            }
+        }
+        Action::BrightnessUp => {
+            change_brightness(enigo, true)?;
+            Ok(Outcome::Emitted)
+        }
+        Action::BrightnessDown => {
+            change_brightness(enigo, false)?;
+            Ok(Outcome::Emitted)
+        }
+        Action::MouseClick { button, clicks } => {
+            let button = match button {
+                MouseButton::Left => Button::Left,
+                MouseButton::Right => Button::Right,
+                MouseButton::Middle => Button::Middle,
+                MouseButton::Back => Button::Back,
+                MouseButton::Forward => Button::Forward,
+            };
+            for _ in 0..*clicks {
+                enigo.button(button, ClickDirection::Click)?;
+            }
+            Ok(Outcome::Emitted)
+        }
+        Action::LaunchApplication { target } => launch_application(target),
+        Action::OpenUrl { url } => open_url(url),
         Action::Scroll {
             horizontal,
             vertical,
@@ -123,6 +159,110 @@ fn execute_once(enigo: &mut Enigo, action: &Action) -> Result<Outcome> {
             },
         },
     }
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn change_brightness(enigo: &mut Enigo, up: bool) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    let key = if up {
+        Key::BrightnessUp
+    } else {
+        Key::BrightnessDown
+    };
+    #[cfg(target_os = "linux")]
+    let key = Key::Other(if up { 0x1008_ff03 } else { 0x1008_ff02 });
+    enigo.key(key, ClickDirection::Click)?;
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn change_brightness(_enigo: &mut Enigo, up: bool) -> Result<()> {
+    use windows_sys::Win32::Devices::Display::{GetMonitorBrightness, SetMonitorBrightness};
+    use windows_sys::Win32::Graphics::Gdi::{MONITOR_DEFAULTTOPRIMARY, MonitorFromWindow};
+    use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+
+    let monitor = unsafe { MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTOPRIMARY) };
+    ensure!(!monitor.is_null(), "no active monitor is available");
+    let (mut minimum, mut current, mut maximum) = (0, 0, 0);
+    let read = unsafe { GetMonitorBrightness(monitor, &mut minimum, &mut current, &mut maximum) };
+    ensure!(
+        read != 0,
+        "the active monitor does not support software brightness control"
+    );
+    let step = ((maximum - minimum) / 10).max(1);
+    let target = if up {
+        current.saturating_add(step).min(maximum)
+    } else {
+        current.saturating_sub(step).max(minimum)
+    };
+    let written = unsafe { SetMonitorBrightness(monitor, target) };
+    ensure!(
+        written != 0,
+        "the active monitor rejected the brightness change"
+    );
+    Ok(())
+}
+
+fn launch_application(target: &str) -> Result<Outcome> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut command = Command::new("open");
+        if target.contains('/') {
+            command.arg(target);
+        } else if target.contains('.') {
+            command.args(["-b", target]);
+        } else {
+            command.args(["-a", target]);
+        }
+        run_opener(&mut command, "launch application")
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let mut command = Command::new("cmd");
+        command.args(["/C", "start", "", target]);
+        run_opener(&mut command, "launch application")
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Command::new(target)
+            .spawn()
+            .with_context(|| format!("cannot launch application: {target}"))?;
+        Ok(Outcome::Emitted)
+    }
+}
+
+fn open_url(url: &str) -> Result<Outcome> {
+    #[cfg(target_os = "macos")]
+    let mut command = {
+        let mut command = Command::new("open");
+        command.arg(url);
+        command
+    };
+    #[cfg(target_os = "windows")]
+    let mut command = {
+        let mut command = Command::new("rundll32");
+        command.args(["url.dll,FileProtocolHandler", url]);
+        command
+    };
+    #[cfg(target_os = "linux")]
+    let mut command = {
+        let mut command = Command::new("xdg-open");
+        command.arg(url);
+        command
+    };
+    run_opener(&mut command, "open URL")
+}
+
+fn run_opener(command: &mut Command, description: &str) -> Result<Outcome> {
+    let output = command
+        .output()
+        .with_context(|| format!("cannot {description}"))?;
+    ensure!(
+        output.status.success(),
+        "{description} failed: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    Ok(Outcome::Emitted)
 }
 
 enum TmuxOutcome {
