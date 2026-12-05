@@ -149,7 +149,7 @@ const INACTIVE: egui::Color32 = egui::Color32::from_gray(28);
 
 const CYCLE_COLORS: [egui::Color32; 7] = [RED, BLUE, GREEN, PURPLE, CYAN, YELLOW, WHITE];
 const SMOOTH_COLORS: [egui::Color32; 6] = [RED, YELLOW, GREEN, CYAN, BLUE, PURPLE];
-const ORBIT_COLORS: [egui::Color32; 9] = [
+const ORBIT_COLORS: [egui::Color32; 8] = [
     egui::Color32::from_rgb(45, 100, 255),
     egui::Color32::from_rgb(128, 60, 180),
     egui::Color32::from_rgb(148, 70, 211),
@@ -158,7 +158,6 @@ const ORBIT_COLORS: [egui::Color32; 9] = [
     egui::Color32::from_rgb(70, 220, 225),
     egui::Color32::from_rgb(200, 160, 240),
     egui::Color32::from_rgb(150, 235, 150),
-    egui::Color32::from_rgb(45, 100, 255),
 ];
 
 fn effect_color(effect: u8, position: f32, time: f32) -> egui::Color32 {
@@ -217,11 +216,7 @@ fn smooth_color(time: f32, duration: f32) -> egui::Color32 {
 fn orbit_color(position: f32, time: f32, duration: f32) -> egui::Color32 {
     let step = (time / duration).floor() as usize % ORBIT_COLORS.len();
     let position_step = (position * ORBIT_COLORS.len() as f32).floor() as usize;
-    if position_step == step {
-        ORBIT_COLORS[step]
-    } else {
-        INACTIVE
-    }
+    ORBIT_COLORS[(position_step + ORBIT_COLORS.len() - step) % ORBIT_COLORS.len()]
 }
 
 fn mix(from: egui::Color32, to: egui::Color32, fraction: f32) -> egui::Color32 {
