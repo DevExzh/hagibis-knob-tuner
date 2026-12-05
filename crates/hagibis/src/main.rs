@@ -220,6 +220,8 @@ fn self_check() -> Result<()> {
         action: Action::Mute,
         repeat: Some(3),
     });
+    config.bindings.pressed_clockwise = Some(Action::NextTrack);
+    config.bindings.pressed_counter_clockwise = Some(Action::PreviousTrack);
     config.validate()?;
     let mut mapper = Mapper::default();
     let now = Instant::now();
@@ -263,6 +265,51 @@ fn self_check() -> Result<()> {
         .expect("accelerated base action");
     anyhow::ensure!(matches!(accelerated.action, Action::VolumeUp) && accelerated.repetitions == 5);
     println!("mapping: held-key chord and slow/fast behavior match");
+
+    mapper.handle(InputEvent::Press(Control::Knob), config.mapping(None));
+    let pressed = mapper
+        .handle(
+            InputEvent::Rotate {
+                direction: Direction::Clockwise,
+                pressed_zone: false,
+                at: now + Duration::from_millis(200),
+            },
+            config.mapping(None),
+        )
+        .expect("pressed clockwise action");
+    anyhow::ensure!(
+        matches!(pressed.action, Action::NextTrack)
+            && pressed.repetitions == 2
+            && pressed.reason == "medium pressed clockwise rotation"
+    );
+    let pressed_back = mapper
+        .handle(
+            InputEvent::Rotate {
+                direction: Direction::CounterClockwise,
+                pressed_zone: true,
+                at: now + Duration::from_millis(450),
+            },
+            config.mapping(None),
+        )
+        .expect("pressed counterclockwise action");
+    anyhow::ensure!(
+        matches!(pressed_back.action, Action::PreviousTrack)
+            && pressed_back.repetitions == 1
+            && pressed_back.reason == "slow pressed counterclockwise rotation"
+    );
+    mapper.handle(InputEvent::Release(Control::Knob), config.mapping(None));
+    let inherited = Mapper::default()
+        .handle(
+            InputEvent::Rotate {
+                direction: Direction::Clockwise,
+                pressed_zone: true,
+                at: now,
+            },
+            Config::default().mapping(None),
+        )
+        .expect("inherited pressed action");
+    anyhow::ensure!(matches!(inherited.action, Action::VolumeUp));
+    println!("mapping: pressed rotation overrides, acceleration, and inheritance match");
 
     use hagibis_core::application::ActiveApplication;
     use hagibis_core::config::{ApplicationProfile, TmuxDirection, TmuxOperation};

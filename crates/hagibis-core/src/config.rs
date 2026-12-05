@@ -109,6 +109,8 @@ pub struct Bindings {
     pub knob_press: Action,
     pub clockwise: Action,
     pub counter_clockwise: Action,
+    pub pressed_clockwise: Option<Action>,
+    pub pressed_counter_clockwise: Option<Action>,
     pub rotation_rules: Vec<RotationRule>,
     pub acceleration: Acceleration,
 }
@@ -120,6 +122,8 @@ impl Default for Bindings {
             knob_press: Action::PlayPause,
             clockwise: Action::VolumeUp,
             counter_clockwise: Action::VolumeDown,
+            pressed_clockwise: None,
+            pressed_counter_clockwise: None,
             rotation_rules: Vec::new(),
             acceleration: Acceleration::default(),
         }
@@ -128,10 +132,12 @@ impl Default for Bindings {
 
 impl Bindings {
     pub fn validate(&self) -> Result<()> {
-        for action in
-            self.keys
-                .iter()
-                .chain([&self.knob_press, &self.clockwise, &self.counter_clockwise])
+        for action in self
+            .keys
+            .iter()
+            .chain([&self.knob_press, &self.clockwise, &self.counter_clockwise])
+            .chain(&self.pressed_clockwise)
+            .chain(&self.pressed_counter_clockwise)
         {
             action.validate()?;
         }
@@ -202,6 +208,8 @@ impl ApplicationProfile {
                     operation: TmuxOperation::PreviousWindow,
                     fallback: None,
                 },
+                pressed_clockwise: None,
+                pressed_counter_clockwise: None,
                 rotation_rules: Vec::new(),
                 acceleration: Acceleration {
                     slow_repeat: 1,

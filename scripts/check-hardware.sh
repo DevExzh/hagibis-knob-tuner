@@ -13,9 +13,9 @@ esac
 
 mode=${1:-all}
 case "$mode" in
-    all | two-key | pressed-knob | led | led-software | led-modes | storage | app-profiles | app-fallback) ;;
+    all | two-key | pressed-knob | pressed-actions | led | led-software | led-modes | storage | app-profiles | app-fallback) ;;
     *)
-        printf 'Usage: %s [all|two-key|pressed-knob|led|led-software|led-modes|storage|app-profiles|app-fallback]\n' "$0" >&2
+        printf 'Usage: %s [all|two-key|pressed-knob|pressed-actions|led|led-software|led-modes|storage|app-profiles|app-fallback]\n' "$0" >&2
         exit 2
         ;;
 esac
@@ -536,6 +536,16 @@ keys = [
 knob_press = { Scroll = { horizontal = 0, vertical = 0 } }
 clockwise = { Scroll = { horizontal = 0, vertical = 0 } }
 counter_clockwise = { Scroll = { horizontal = 0, vertical = 0 } }
+EOF
+
+if [[ "$mode" == pressed-actions ]]; then
+    cat >> "$config" <<'EOF'
+pressed_clockwise = { Scroll = { horizontal = 0, vertical = 0 } }
+pressed_counter_clockwise = { Scroll = { horizontal = 0, vertical = 0 } }
+EOF
+fi
+
+cat >> "$config" <<'EOF'
 
 [acceleration]
 medium_max_interval_ms = 180
@@ -561,6 +571,10 @@ knob_pressed = false
 band = "Any"
 action = { Scroll = { horizontal = 0, vertical = 0 } }
 repeat = 2
+EOF
+
+if [[ "$mode" != pressed-actions ]]; then
+    cat >> "$config" <<'EOF'
 
 [[rotation_rules]]
 name = "pressed knob + clockwise"
@@ -580,6 +594,7 @@ band = "Any"
 action = { Scroll = { horizontal = 0, vertical = 0 } }
 repeat = 1
 EOF
+fi
 
 if [[ "$mode" == app-profiles || "$mode" == app-fallback ]]; then
     cat >> "$config" <<'EOF'
@@ -689,6 +704,10 @@ if start_driver; then
     if [[ "$mode" == all || "$mode" == pressed-knob ]] && ! "$aborted"; then
         check_action 'Pressed knob + clockwise' 'Hold the knob down, rotate clockwise one detent, then release the knob.' 'pressed knob + clockwise ×3: Scroll (0, 0)' 8 || true
         if ! "$aborted"; then check_action 'Pressed knob + counterclockwise' 'Hold the knob down, rotate counterclockwise one detent, then release the knob.' 'pressed knob + counterclockwise ×1: Scroll (0, 0)' 7 || true; fi
+    fi
+    if [[ "$mode" == pressed-actions ]] && ! "$aborted"; then
+        check_action 'Direct pressed clockwise binding' 'Hold the knob down, rotate clockwise one detent, then release the knob.' 'slow pressed clockwise rotation ×1: Scroll (0, 0)' 8 || true
+        if ! "$aborted"; then check_action 'Direct pressed counterclockwise binding' 'Hold the knob down, rotate counterclockwise one detent, then release the knob.' 'slow pressed counterclockwise rotation ×1: Scroll (0, 0)' 7 || true; fi
     fi
     if [[ "$mode" == app-profiles ]] && ! "$aborted"; then
         check_app_profiles

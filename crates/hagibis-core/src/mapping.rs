@@ -90,20 +90,36 @@ impl Mapper {
                     let repeat = rule.repeat.unwrap_or(config.acceleration.repeat(band));
                     return effect(rule.action.clone(), repeat, &rule.name);
                 }
-                let action = match direction {
-                    Direction::Clockwise => &config.clockwise,
-                    Direction::CounterClockwise => &config.counter_clockwise,
+                let action = match (direction, knob_pressed) {
+                    (Direction::Clockwise, false) => &config.clockwise,
+                    (Direction::CounterClockwise, false) => &config.counter_clockwise,
+                    (Direction::Clockwise, true) => config
+                        .pressed_clockwise
+                        .as_ref()
+                        .unwrap_or(&config.clockwise),
+                    (Direction::CounterClockwise, true) => config
+                        .pressed_counter_clockwise
+                        .as_ref()
+                        .unwrap_or(&config.counter_clockwise),
                 };
-                effect(
-                    action.clone(),
-                    config.acceleration.repeat(band),
-                    match band {
-                        SpeedBand::Slow => "slow rotation",
-                        SpeedBand::Medium => "medium rotation",
-                        SpeedBand::Fast => "fast rotation",
-                        SpeedBand::Any => "rotation",
-                    },
-                )
+                let speed = match band {
+                    SpeedBand::Slow => "slow",
+                    SpeedBand::Medium => "medium",
+                    SpeedBand::Fast => "fast",
+                    SpeedBand::Any => "any-speed",
+                };
+                let direction_name = match direction {
+                    Direction::Clockwise => "clockwise",
+                    Direction::CounterClockwise => "counterclockwise",
+                };
+                let reason = if knob_pressed {
+                    format!("{speed} pressed {direction_name} rotation")
+                } else if band == SpeedBand::Any {
+                    "rotation".into()
+                } else {
+                    format!("{speed} rotation")
+                };
+                effect(action.clone(), config.acceleration.repeat(band), &reason)
             }
         }
     }

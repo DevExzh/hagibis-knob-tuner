@@ -32,6 +32,7 @@ pub fn run(config: Config) -> Result<()> {
                 error: None,
                 selected_profile: None,
                 selected_control: 0,
+                selected_rotation: RotationSelection::default(),
                 active_application: None,
                 led_effect,
                 led_effect_input: led_effect.filter(|effect| *effect <= 8).unwrap_or(0),
@@ -50,6 +51,7 @@ struct SettingsApp {
     error: Option<String>,
     selected_profile: Option<usize>,
     selected_control: usize,
+    selected_rotation: RotationSelection,
     active_application: Option<ActiveApplication>,
     led_effect: Option<u8>,
     led_effect_input: u8,
@@ -298,6 +300,7 @@ impl eframe::App for SettingsApp {
                         &mut self.config.profiles[index].bindings,
                         format!("profile-{index}"),
                         &mut self.selected_control,
+                        &mut self.selected_rotation,
                     );
                 } else {
                     bindings_editor(
@@ -305,6 +308,7 @@ impl eframe::App for SettingsApp {
                         &mut self.config.bindings,
                         "global".into(),
                         &mut self.selected_control,
+                        &mut self.selected_rotation,
                     );
                 }
                 ui.separator();
@@ -514,11 +518,27 @@ fn device_control_selector(ui: &mut egui::Ui, selected: &mut usize) {
     }
 }
 
+#[derive(Clone, Copy)]
+struct RotationSelection {
+    pressed: bool,
+    direction: Direction,
+}
+
+impl Default for RotationSelection {
+    fn default() -> Self {
+        Self {
+            pressed: false,
+            direction: Direction::Clockwise,
+        }
+    }
+}
+
 fn bindings_editor(
     ui: &mut egui::Ui,
     bindings: &mut Bindings,
     prefix: String,
     selected_control: &mut usize,
+    selected_rotation: &mut RotationSelection,
 ) {
     ui.heading("Keys and knob");
     ui.horizontal(|ui| {
@@ -541,18 +561,35 @@ fn bindings_editor(
     });
     ui.separator();
     ui.heading("Rotation");
+    rotation_selector(ui, selected_rotation);
     ui.group(|ui| {
-        ui.label("Clockwise");
-        action_editor(ui, &mut bindings.clockwise, format!("{prefix}-clockwise"));
+        ui.label(selected_rotation_name(*selected_rotation));
+        match (selected_rotation.pressed, selected_rotation.direction) {
+            (false, Direction::Clockwise) => {
+                action_editor(ui, &mut bindings.clockwise, format!("{prefix}-clockwise"));
+            }
+            (false, Direction::CounterClockwise) => {
+                action_editor(
+                    ui,
+                    &mut bindings.counter_clockwise,
+                    format!("{prefix}-counter-clockwise"),
+                );
+            }
+            (true, Direction::Clockwise) => pressed_action_editor(
+                ui,
+                &mut bindings.pressed_clockwise,
+                &bindings.clockwise,
+                format!("{prefix}-pressed-clockwise"),
+            ),
+            (true, Direction::CounterClockwise) => pressed_action_editor(
+                ui,
+                &mut bindings.pressed_counter_clockwise,
+                &bindings.counter_clockwise,
+                format!("{prefix}-pressed-counter-clockwise"),
+            ),
+        }
     });
-    ui.group(|ui| {
-        ui.label("Counterclockwise");
-        action_editor(
-            ui,
-            &mut bindings.counter_clockwise,
-            format!("{prefix}-counter-clockwise"),
-        );
-    });
+    ui.small("Select an arrow to edit that gesture. Knob-held arrows can use the normal action or a separate override.");
     ui.collapsing("Acceleration", |ui| {
         let acceleration = &mut bindings.acceleration;
         ui.horizontal(|ui| {
@@ -640,6 +677,204 @@ fn bindings_editor(
     }
     if let Some(index) = remove {
         bindings.rotation_rules.remove(index);
+    }
+}
+
+fn rotation_selection(index: usize) -> RotationSelection {
+    RotationSelection {
+        pressed: index >= 2,
+        direction: if index.is_multiple_of(2) {
+            Direction::Clockwise
+        } else {
+            Direction::CounterClockwise
+        },
+    }
+}
+
+fn selected_rotation_name(selection: RotationSelection) -> &'static str {
+    match (selection.pressed, selection.direction) {
+        (false, Direction::Clockwise) => "Turn clockwise",
+        (false, Direction::CounterClockwise) => "Turn counterclockwise",
+        (true, Direction::Clockwise) => "Hold knob + turn clockwise",
+        (true, Direction::CounterClockwise) => "Hold knob + turn counterclockwise",
+    }
+}
+
+fn rotation_selector(ui: &mut egui::Ui, selected: &mut RotationSelection) {
+    const TILE_WIDTH: f32 = 90.0;
+    let (response, painter) = ui.allocate_painter(
+        egui::Vec2::new(TILE_WIDTH * 4.0, 136.0),
+        egui::Sense::click(),
+    );
+    let rect = response.rect;
+    let tile_rect = |index: usize| {
+        egui::Rect::from_min_size(
+            rect.min + egui::vec2(index as f32 * TILE_WIDTH + 2.0, 0.0),
+            egui::vec2(TILE_WIDTH - 4.0, rect.height()),
+        )
+    };
+    let selection_at = |point: egui::Pos2| {
+        if !rect.contains(point) {
+            return None;
+        }
+        let index = ((point.x - rect.left()) / TILE_WIDTH) as usize;
+        (index < 4).then_some(index)
+    };
+    let hovered = response.hover_pos().and_then(selection_at);
+    if response.clicked()
+        && let Some(index) = response.interact_pointer_pos().and_then(selection_at)
+    {
+        *selected = rotation_selection(index);
+    }
+    for index in 0..4 {
+        let selection = rotation_selection(index);
+        let is_selected =
+            selected.pressed == selection.pressed && selected.direction == selection.direction;
+        let tile = tile_rect(index);
+        let accent = egui::Color32::from_rgb(46, 128, 150);
+        let fill = if is_selected {
+            accent
+        } else if hovered == Some(index) {
+            egui::Color32::from_gray(62)
+        } else {
+            egui::Color32::from_gray(32)
+        };
+        let foreground = if is_selected {
+            egui::Color32::WHITE
+        } else {
+            egui::Color32::from_gray(190)
+        };
+        painter.rect_filled(tile, 9.0, fill);
+        if is_selected {
+            painter.rect_stroke(
+                tile,
+                9.0,
+                egui::Stroke::new(2.0, egui::Color32::from_rgb(100, 220, 235)),
+                egui::StrokeKind::Outside,
+            );
+        }
+        rotation_icon(
+            &painter,
+            egui::pos2(tile.center().x, tile.top() + 43.0),
+            selection,
+            foreground,
+            fill,
+        );
+        painter.text(
+            egui::pos2(tile.center().x, tile.top() + 101.0),
+            egui::Align2::CENTER_CENTER,
+            match selection.direction {
+                Direction::Clockwise => "Clockwise",
+                Direction::CounterClockwise => "Counterclockwise",
+            },
+            egui::FontId::proportional(11.0),
+            foreground,
+        );
+        painter.text(
+            egui::pos2(tile.center().x, tile.top() + 120.0),
+            egui::Align2::CENTER_CENTER,
+            if selection.pressed {
+                "Hold + turn"
+            } else {
+                "Turn"
+            },
+            egui::FontId::proportional(11.0),
+            foreground,
+        );
+    }
+    if let Some(index) = hovered {
+        response.on_hover_text(selected_rotation_name(rotation_selection(index)));
+    }
+}
+
+fn rotation_icon(
+    painter: &egui::Painter,
+    center: egui::Pos2,
+    selection: RotationSelection,
+    foreground: egui::Color32,
+    background: egui::Color32,
+) {
+    let start = 40.0_f32.to_radians();
+    let sweep = 280.0_f32.to_radians();
+    let points: Vec<egui::Pos2> = (0..=40)
+        .map(|step| {
+            let progress = step as f32 / 40.0;
+            let angle = match selection.direction {
+                Direction::Clockwise => start + sweep * progress,
+                Direction::CounterClockwise => start + sweep * (1.0 - progress),
+            };
+            center + egui::vec2(angle.cos(), angle.sin()) * 31.0
+        })
+        .collect();
+    let stroke = egui::Stroke::new(2.5, foreground);
+    let end = points[points.len() - 1];
+    let tangent = (end - points[points.len() - 2]).normalized();
+    let normal = egui::vec2(-tangent.y, tangent.x);
+    let arrow_base = end - tangent * 9.0;
+    painter.line(points, stroke);
+    painter.line(
+        vec![arrow_base + normal * 5.0, end, arrow_base - normal * 5.0],
+        stroke,
+    );
+    painter.circle_filled(center, 21.0, background);
+    painter.circle_filled(
+        center,
+        18.0,
+        if selection.pressed {
+            egui::Color32::from_gray(36)
+        } else {
+            egui::Color32::from_gray(70)
+        },
+    );
+    painter.circle_stroke(center, 18.0, egui::Stroke::new(1.5, foreground));
+    if selection.pressed {
+        painter.line_segment(
+            [
+                center + egui::vec2(0.0, -10.0),
+                center + egui::vec2(0.0, 7.0),
+            ],
+            egui::Stroke::new(2.0, foreground),
+        );
+        painter.line(
+            vec![
+                center + egui::vec2(-5.0, 2.0),
+                center + egui::vec2(0.0, 7.0),
+                center + egui::vec2(5.0, 2.0),
+            ],
+            egui::Stroke::new(2.0, foreground),
+        );
+    } else {
+        painter.line_segment(
+            [
+                center + egui::vec2(0.0, -13.0),
+                center + egui::vec2(0.0, -7.0),
+            ],
+            egui::Stroke::new(2.0, foreground),
+        );
+    }
+}
+
+fn pressed_action_editor(
+    ui: &mut egui::Ui,
+    action: &mut Option<Action>,
+    normal: &Action,
+    id: String,
+) {
+    let mut customized = action.is_some();
+    ui.horizontal_wrapped(|ui| {
+        if ui
+            .checkbox(&mut customized, "Use a separate pressed action")
+            .changed()
+        {
+            *action = customized.then(|| normal.clone());
+        }
+        if !customized {
+            ui.label(format!("Using normal rotation: {}", normal.label()));
+        }
+    });
+    if let Some(action) = action {
+        action_editor(ui, action, id);
+        ui.small("Choose Disabled to suppress this pressed gesture, or enable an advanced rule below for chords and speed-specific actions.");
     }
 }
 
