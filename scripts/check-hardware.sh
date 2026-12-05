@@ -13,9 +13,9 @@ esac
 
 mode=${1:-all}
 case "$mode" in
-    all | two-key | pressed-knob | led | storage | app-profiles | app-fallback) ;;
+    all | two-key | pressed-knob | led | led-software | led-modes | storage | app-profiles | app-fallback) ;;
     *)
-        printf 'Usage: %s [all|two-key|pressed-knob|led|storage|app-profiles|app-fallback]\n' "$0" >&2
+        printf 'Usage: %s [all|two-key|pressed-knob|led|led-software|led-modes|storage|app-profiles|app-fallback]\n' "$0" >&2
         exit 2
         ;;
 esac
@@ -42,6 +42,8 @@ aborted=false
 tmux_session=''
 left_pane=''
 right_pane=''
+original_led_effect=''
+led_restore_pending=false
 
 record() {
     results+="$1: $2"$'\n'
@@ -258,6 +260,111 @@ check_led_gesture() {
     esac
 }
 
+read_led_effect() {
+    local output effect
+    output=$("$binary" led-effect)
+    effect=${output#effect=}
+    effect=${effect%% *}
+    if [[ ! "$effect" =~ ^[0-9]+$ ]]; then
+        printf 'Could not parse LED effect response: %s\n' "$output" >&2
+        return 1
+    fi
+    printf '%s\n' "$effect"
+}
+
+restore_original_led() {
+    "$binary" led-effect "$original_led_effect" >/dev/null
+    if [[ $(read_led_effect) == "$original_led_effect" ]]; then
+        led_restore_pending=false
+        return 0
+    fi
+    return 1
+}
+
+check_software_led() {
+    local alternate=3
+    original_led_effect=$(read_led_effect)
+    led_restore_pending=true
+    printf '\nSaved the original LED effect: %s.\n' "$original_led_effect"
+    record PASS 'Software LED state read'
+    if [[ "$original_led_effect" == 3 ]]; then
+        alternate=5
+    fi
+    "$binary" led-effect "$alternate" >/dev/null
+    check_led_gesture 'Software RGB effect selection' \
+        "The script selected RGB effect $alternate." \
+        'Did the light turn on or change to another RGB effect?' || true
+    if ! "$aborted"; then
+        "$binary" led-effect 0 >/dev/null
+        check_led_gesture 'Software LED off' \
+            'The script selected effect 0.' \
+            'Is the light off now?' || true
+    fi
+    if ! "$aborted"; then
+        "$binary" led-effect 5 >/dev/null
+        check_led_gesture 'Software LED on and effect selection' \
+            'The script selected effect 5.' \
+            'Did the light turn on with an RGB effect?' || true
+    fi
+    if restore_original_led; then
+        printf 'Restored and verified original LED effect %s.\n' "$original_led_effect"
+        record PASS 'Original LED effect restoration'
+    else
+        record FAIL 'Original LED effect restoration'
+    fi
+}
+
+check_led_modes() {
+    local effect reply
+    local count=0
+    local complete=false
+    original_led_effect=$(read_led_effect)
+    led_restore_pending=true
+    printf '\nSaved the original LED effect: %s.\n' "$original_led_effect"
+    printf 'Starting at effect 1. Effect 0 is off and is not counted as a color mode.\n'
+    printf 'Answer y only for a visible effect not already seen during this run.\n'
+    for ((effect = 1; effect <= 32; effect += 1)); do
+        "$binary" led-effect "$effect" >/dev/null
+        printf '\nSelected RGB effect %d (confirmed available: %d).\n' "$effect" "$count"
+        while true; do
+            read_reply 'Is this a new visible RGB effect? [y=new, r=repeated, n=no effect, q=quit] '
+            case "$reply" in
+                y | Y)
+                    count=$((count + 1))
+                    led_changes=$((led_changes + 1))
+                    record PASS "RGB effect $effect is available"
+                    break
+                    ;;
+                r | R | n | N)
+                    complete=true
+                    break
+                    ;;
+                q | Q)
+                    aborted=true
+                    record UNVERIFIED "RGB mode count (stopped after $count confirmed modes)"
+                    break
+                    ;;
+                *) printf 'Please enter y, r, n, or q.\n' ;;
+            esac
+        done
+        if "$complete" || "$aborted"; then
+            break
+        fi
+    done
+    if "$complete"; then
+        printf '\nEffect %d did not add a new visible mode. Confirmed RGB color modes: %d.\n' "$effect" "$count"
+        record PASS "Confirmed RGB mode count: $count (excluding off)"
+    elif ! "$aborted"; then
+        record UNVERIFIED 'RGB mode count (32 effects checked without reaching the end)'
+    fi
+    if restore_original_led; then
+        printf 'Restored and verified original LED effect %s.\n' "$original_led_effect"
+        record PASS 'Original LED effect restoration'
+    else
+        record FAIL 'Original LED effect restoration'
+    fi
+}
+
 check_storage() {
     local actual reply i
     local connected=false
@@ -390,6 +497,11 @@ cleanup() {
     if [[ -f "$original" ]] && ! verify_restoration; then
         status=1
     fi
+    if "$led_restore_pending" && ! restore_original_led; then
+        printf 'Could not restore the original LED effect %s.\n' "$original_led_effect" >&2
+        record FAIL 'LED restoration during cleanup'
+        status=1
+    fi
     if [[ -n "$tmux_session" ]]; then
         tmux kill-session -t "$tmux_session" 2>/dev/null || true
     fi
@@ -495,18 +607,27 @@ fast_repeat = 1
 EOF
 fi
 
-printf '\nThis test changes device assignments temporarily, but not your saved settings.\n'
-if [[ "$mode" == app-profiles ]]; then
-    printf 'Ghostty actions control only the isolated tmux session; other apps use harmless test actions.\n'
-    printf 'You will switch between the test tmux window, another app, and this script.\n'
-elif [[ "$mode" == app-fallback ]]; then
-    printf 'The non-Ghostty action is a zero-distance scroll: no visible effect is expected.\n'
-    printf 'The test verifies the foreground app and global binding in the driver log.\n'
+if [[ "$mode" == led-software || "$mode" == led-modes ]]; then
+    printf '\nThis test changes the RGB effect temporarily, but not your saved settings or key assignments.\n'
+    printf 'Watch the hub light when the script selects effects and answer the visible-response questions.\n'
+    if [[ "$mode" == led-modes ]]; then
+        printf 'Mark repeated or unavailable effects so the script can stop and calculate the total.\n'
+    fi
+    printf 'The script restores the original RGB effect on exit.\n'
 else
-    printf 'All test actions are zero-distance scrolls: logs appear without changing volume or typing.\n'
-    printf 'Identify the keys clockwise from the top-left. Operate only the hub during input steps.\n'
+    printf '\nThis test changes device assignments temporarily, but not your saved settings.\n'
+    if [[ "$mode" == app-profiles ]]; then
+        printf 'Ghostty actions control only the isolated tmux session; other apps use harmless test actions.\n'
+        printf 'You will switch between the test tmux window, another app, and this script.\n'
+    elif [[ "$mode" == app-fallback ]]; then
+        printf 'The non-Ghostty action is a zero-distance scroll: no visible effect is expected.\n'
+        printf 'The test verifies the foreground app and global binding in the driver log.\n'
+    else
+        printf 'All test actions are zero-distance scrolls: logs appear without changing volume or typing.\n'
+        printf 'Identify the keys clockwise from the top-left. Operate only the hub during input steps.\n'
+    fi
+    printf 'The script restores key assignments on exit. LED checks use hardware gestures.\n'
 fi
-printf 'The script restores key assignments on exit. LED checks use hardware gestures.\n'
 printf 'Connect the hub, then press Return to begin [q=quit]: '
 IFS= read -r begin || begin=q
 if [[ "$begin" == q || "$begin" == Q ]]; then
@@ -536,6 +657,16 @@ fi
 
 if [[ "$mode" == storage ]]; then
     check_storage
+    exit $?
+fi
+
+if [[ "$mode" == led-software ]]; then
+    check_software_led
+    exit $?
+fi
+
+if [[ "$mode" == led-modes ]]; then
+    check_led_modes
     exit $?
 fi
 
@@ -581,7 +712,7 @@ else
 fi
 
 if [[ "$mode" == all || "$mode" == led ]] && ! "$aborted"; then
-    printf '\nLED checks use hardware gestures, not an unverified software command.\n'
+    printf '\nThese LED checks use hardware gestures rather than software writes.\n'
     printf 'Watch the hub light during each three-second key hold.\n'
     check_led_gesture 'Hardware LED toggle' 'Hold the bottom-left key for three seconds, then release it.' 'Did the light switch on or off?' || true
     if ! "$aborted"; then check_led_gesture 'Hardware LED toggle back' 'Hold the bottom-left key for three seconds again.' 'Did the light switch back?' || true; fi

@@ -12,6 +12,7 @@ use std::time::Duration;
 pub fn run(config: Config) -> Result<()> {
     let (events, receiver) = std::sync::mpsc::channel();
     let driver = Driver::new(config.clone(), events)?;
+    let led_effect = driver.read_led_effect().ok();
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([900.0, 940.0])
@@ -31,6 +32,8 @@ pub fn run(config: Config) -> Result<()> {
                 error: None,
                 selected_profile: None,
                 active_application: None,
+                led_effect,
+                led_effect_input: led_effect.filter(|effect| *effect <= 8).unwrap_or(0),
             }))
         }),
     )
@@ -46,6 +49,8 @@ struct SettingsApp {
     error: Option<String>,
     selected_profile: Option<usize>,
     active_application: Option<ActiveApplication>,
+    led_effect: Option<u8>,
+    led_effect_input: u8,
 }
 
 impl SettingsApp {
@@ -111,6 +116,34 @@ impl SettingsApp {
         {
             Ok(()) => self.error = None,
             Err(error) => self.error = Some(format!("{error:#}")),
+        }
+    }
+
+    fn refresh_led_effect(&mut self) {
+        match self.driver.read_led_effect() {
+            Ok(effect) => {
+                self.led_effect = Some(effect);
+                self.led_effect_input = if effect <= 8 { effect } else { 0 };
+                self.error = None;
+            }
+            Err(error) => self.error = Some(format!("cannot read LED effect: {error:#}")),
+        }
+    }
+
+    fn set_led_effect(&mut self, effect: u8) {
+        match self.driver.set_led_effect(effect) {
+            Ok(actual) => {
+                self.led_effect = Some(actual);
+                self.led_effect_input = actual;
+                self.error = None;
+                let message = if actual == 0 {
+                    "LED turned off".to_owned()
+                } else {
+                    format!("LED effect {actual} applied")
+                };
+                self.push_log(&message);
+            }
+            Err(error) => self.error = Some(format!("cannot set LED effect: {error:#}")),
         }
     }
 
@@ -267,13 +300,57 @@ impl eframe::App for SettingsApp {
                     bindings_editor(ui, &mut self.config.bindings, "global".into());
                 }
                 ui.separator();
-                ui.heading("LED (hardware controlled)");
-                ui.label("Hold the bottom-left key for 3 seconds to turn the light on or off.");
-                ui.label("Hold the bottom-right key for 3 seconds to change the RGB lighting mode.");
-                ui.small("These gestures work during custom mode. No direct software LED command has been verified.");
+                ui.heading("LED");
+                ui.horizontal_wrapped(|ui| {
+                    ui.label("Current:");
+                    ui.strong(match self.led_effect {
+                        Some(effect) => led_effect_label(effect),
+                        None => "Not read".into(),
+                    });
+                    if ui.button("Refresh").clicked() {
+                        self.refresh_led_effect();
+                    }
+                });
+                ui.horizontal_wrapped(|ui| {
+                    if ui.button("Turn off").clicked() {
+                        self.set_led_effect(0);
+                    }
+                    egui::ComboBox::from_id_salt("led-effect-selector")
+                        .selected_text(led_effect_label(self.led_effect_input))
+                        .show_ui(ui, |ui| {
+                            for effect in 1..=8 {
+                                ui.selectable_value(
+                                    &mut self.led_effect_input,
+                                    effect,
+                                    led_effect_label(effect),
+                                );
+                            }
+                        });
+                    if ui.button("Apply effect").clicked() {
+                        self.set_led_effect(self.led_effect_input);
+                    }
+                });
+                ui.small("Effects 1–8 are verified RGB modes. Effect 0 and values above 8 turn the light off. Names are descriptive, not official. Changes are read back from the device.");
+                ui.small("Hardware alternative: hold the bottom-left key for 3 seconds to toggle the light, or the bottom-right key for 3 seconds to select the next effect.");
             });
         });
     }
+}
+
+fn led_effect_label(effect: u8) -> String {
+    let name = match effect {
+        0 => return "Off".into(),
+        1 => "Rainbow cycle",
+        2 => "Fast rainbow",
+        3 => "Ocean cycle",
+        4 => "Violet orbit",
+        5 => "Ice orbit",
+        6 => "Breathing rainbow",
+        7 => "Rainbow steps",
+        8 => "Breathing violet orbit",
+        _ => return format!("Off (mode {effect})"),
+    };
+    format!("{effect} · {name}")
 }
 
 fn application_identifier(application: &ActiveApplication) -> String {

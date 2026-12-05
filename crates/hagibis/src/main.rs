@@ -43,6 +43,9 @@ enum Command {
         zone: u8,
         function: u32,
     },
+    LedEffect {
+        value: Option<u8>,
+    },
 }
 
 fn main() -> Result<()> {
@@ -129,6 +132,12 @@ fn main() -> Result<()> {
             let response = controller.query(Report::set_key(zone, function)?)?;
             println!("zone={zone} response={response}");
         }
+        Command::LedEffect { value } => {
+            let controller = Controller::open(&api)?;
+            let request = value.map_or_else(Report::led_effect, Report::set_led_effect);
+            let response = controller.query(request)?;
+            println!("effect={} raw={response}", response.led_effect_value());
+        }
         Command::SelfCheck => self_check()?,
         Command::Run { .. } | Command::CheckConfig => unreachable!(),
     }
@@ -194,6 +203,12 @@ fn self_check() -> Result<()> {
     anyhow::ensure!(report.encode().as_slice() == ciphertext.as_slice());
     anyhow::ensure!(Report::decode(&ciphertext)?.as_bytes() == report.as_bytes());
     println!("protocol: captured encryption and decode vectors match");
+    anyhow::ensure!(Report::led_effect().access() == 1);
+    let led_write = Report::set_led_effect(5);
+    anyhow::ensure!(
+        led_write.command() == 0x11 && led_write.access() == 4 && led_write.led_effect_value() == 5
+    );
+    println!("protocol: LED effect read/write frames match the verified layout");
 
     let mut config = Config::default();
     config.bindings.rotation_rules.push(RotationRule {

@@ -2,7 +2,7 @@ use crate::config::Config;
 use crate::device::{Controller, HidApi};
 use crate::input::{self, BACKEND_READY, InputShared};
 use crate::protocol::{Report, ZONE_COUNT};
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
@@ -90,6 +90,7 @@ impl Shared {
 pub struct Driver {
     shared: Arc<Shared>,
     worker: Mutex<Option<JoinHandle<Result<(), String>>>>,
+    controller: Mutex<Option<Arc<Mutex<Controller>>>>,
 }
 
 impl Driver {
@@ -107,6 +108,7 @@ impl Driver {
         Ok(Self {
             shared,
             worker: Mutex::new(None),
+            controller: Mutex::new(None),
         })
     }
 
@@ -207,6 +209,10 @@ impl Driver {
             .worker
             .lock()
             .map_err(|_| anyhow::anyhow!("worker lock is poisoned"))? = Some(worker);
+        *self
+            .controller
+            .lock()
+            .map_err(|_| anyhow::anyhow!("device controller lock is poisoned"))? = Some(controller);
         self.shared.send(RuntimeEvent::Active(true));
         Ok(())
     }
@@ -214,7 +220,15 @@ impl Driver {
     pub fn stop(&self) -> Result<()> {
         self.shared.input.active.store(false, Ordering::Release);
         self.shared.input.reset.store(true, Ordering::Release);
-        self.finish_worker()
+        let result = self.finish_worker();
+        let cleared = self
+            .controller
+            .lock()
+            .map(|mut controller| {
+                controller.take();
+            })
+            .map_err(|_| anyhow::anyhow!("device controller lock is poisoned"));
+        result.and(cleared)
     }
 
     pub fn update(&self, config: Config) -> Result<()> {
@@ -226,6 +240,44 @@ impl Driver {
             .write()
             .map_err(|_| anyhow::anyhow!("settings lock is poisoned"))? = config.clone();
         Ok(())
+    }
+
+    pub fn read_led_effect(&self) -> Result<u8> {
+        Ok(self.query_led(Report::led_effect())?.led_effect_value())
+    }
+
+    pub fn set_led_effect(&self, effect: u8) -> Result<u8> {
+        let acknowledged = self.query_led(Report::set_led_effect(effect))?;
+        ensure!(
+            acknowledged.led_effect_value() == effect,
+            "device acknowledged LED effect {} instead of {effect}",
+            acknowledged.led_effect_value()
+        );
+        let actual = self.read_led_effect()?;
+        ensure!(
+            actual == effect,
+            "device read back LED effect {actual} instead of {effect}"
+        );
+        Ok(actual)
+    }
+
+    fn query_led(&self, report: Report) -> Result<Report> {
+        let controller = self
+            .controller
+            .lock()
+            .map_err(|_| anyhow::anyhow!("device controller lock is poisoned"))?
+            .clone();
+        if let Some(controller) = controller {
+            return controller
+                .lock()
+                .map_err(|_| anyhow::anyhow!("device controller lock is poisoned"))?
+                .query(report)
+                .context("LED command failed");
+        }
+        let api = HidApi::new().context("cannot initialize HID for LED control")?;
+        Controller::open(&api)?
+            .query(report)
+            .context("LED command failed")
     }
 
     fn recover_pending(&self) -> Result<()> {

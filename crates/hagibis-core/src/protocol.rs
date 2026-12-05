@@ -34,6 +34,17 @@ impl Report {
         Self::query(0x51)
     }
 
+    pub fn led_effect() -> Self {
+        Self::query(0x11)
+    }
+
+    pub fn set_led_effect(effect: u8) -> Self {
+        let mut report = Self::query(0x11);
+        report.0[3] = 4;
+        report.0[5] = effect;
+        report
+    }
+
     pub fn key(zone: u8) -> Result<Self> {
         ensure!(zone < ZONE_COUNT, "zone {zone} is out of range");
         let mut report = Self::query(0x10);
@@ -73,6 +84,10 @@ impl Report {
         self.0[4]
     }
 
+    pub fn led_effect_value(&self) -> u8 {
+        self.0[5]
+    }
+
     pub fn version_string(&self) -> String {
         format!("{}.{}.{}", self.0[10], self.0[11], self.0[12])
     }
@@ -101,7 +116,7 @@ impl Report {
             decrypt_block(block);
         }
         let report = Self(output);
-        if report.0[0] != 1 || !matches!(report.0[1] & 0x3f, 1 | 4 | 6 | 7) {
+        if report.0[0] & 0x1f != 1 || !matches!(report.0[1] & 0x3f, 1 | 4 | 6 | 7 | 0x0b) {
             bail!("not a UC1104 configuration report: {:02x?}", &output[..8]);
         }
         Ok(report)
