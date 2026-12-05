@@ -128,7 +128,7 @@ fn draw_effect(painter: &egui::Painter, center: egui::Pos2, radius: f32, effect:
         let next = (segment + 1) as f32 / SEGMENTS as f32;
         let color = effect_color(effect, position, time);
         let point = |position: f32| {
-            let angle = position * TAU;
+            let angle = position * TAU - TAU / 4.0;
             center + egui::vec2(angle.cos(), angle.sin()) * radius
         };
         painter.line_segment(
@@ -138,85 +138,118 @@ fn draw_effect(painter: &egui::Painter, center: egui::Pos2, radius: f32, effect:
     }
 }
 
+const RED: egui::Color32 = egui::Color32::from_rgb(255, 40, 40);
+const YELLOW: egui::Color32 = egui::Color32::from_rgb(255, 220, 40);
+const GREEN: egui::Color32 = egui::Color32::from_rgb(55, 220, 85);
+const CYAN: egui::Color32 = egui::Color32::from_rgb(40, 220, 220);
+const BLUE: egui::Color32 = egui::Color32::from_rgb(45, 100, 255);
+const PURPLE: egui::Color32 = egui::Color32::from_rgb(155, 55, 205);
+const WHITE: egui::Color32 = egui::Color32::from_rgb(255, 255, 255);
+const INACTIVE: egui::Color32 = egui::Color32::from_gray(28);
+
+const CYCLE_COLORS: [egui::Color32; 7] = [RED, BLUE, GREEN, PURPLE, CYAN, YELLOW, WHITE];
+const SMOOTH_COLORS: [egui::Color32; 6] = [RED, YELLOW, GREEN, CYAN, BLUE, PURPLE];
+const ORBIT_COLORS: [egui::Color32; 9] = [
+    egui::Color32::from_rgb(45, 100, 255),
+    egui::Color32::from_rgb(128, 60, 180),
+    egui::Color32::from_rgb(148, 70, 211),
+    egui::Color32::from_rgb(255, 150, 195),
+    egui::Color32::from_rgb(150, 235, 150),
+    egui::Color32::from_rgb(70, 220, 225),
+    egui::Color32::from_rgb(200, 160, 240),
+    egui::Color32::from_rgb(150, 235, 150),
+    egui::Color32::from_rgb(45, 100, 255),
+];
+
 fn effect_color(effect: u8, position: f32, time: f32) -> egui::Color32 {
     match effect {
-        1 => hsv(position - time * 0.12, 0.88, 1.0),
-        2 => hsv(position - time * 0.55, 0.95, 1.0),
-        3 => {
-            let wave = ((position - time * 0.1) * TAU).sin();
-            hsv(0.54 + wave * 0.08, 0.88, 0.95)
-        }
-        4 => orbit(position, time, 0.76, false),
-        5 => orbit(position, time, 0.56, true),
+        1 => stepped_color(time, 3.0),
+        2 => smooth_color(time, 1.0),
+        3 => smooth_color(time, 3.0),
+        4 => orbit_color(position, time, 1.0),
+        5 => orbit_color(position, time, 0.5),
         6 => {
-            let brightness = 0.18 + 0.82 * breathing(time, 2.2);
-            hsv(position - time * 0.06, 0.88, brightness)
+            let index = (time / 1.0).floor() as usize % CYCLE_COLORS.len();
+            if time.rem_euclid(1.0) < 0.5 {
+                CYCLE_COLORS[index]
+            } else {
+                INACTIVE
+            }
         }
         7 => {
-            let step = (position * 8.0).floor() / 8.0;
-            hsv(step - (time * 1.5).floor() / 8.0, 0.9, 1.0)
+            let index = (time / 1.0).floor() as usize % CYCLE_COLORS.len();
+            let phase = time.rem_euclid(1.0);
+            let brightness = if phase < 0.5 {
+                phase * 2.0
+            } else {
+                (1.0 - phase) * 2.0
+            };
+            dim(CYCLE_COLORS[index], brightness)
         }
         8 => {
-            let color = orbit(position, time, 0.76, false);
-            let brightness = 0.2 + 0.8 * breathing(time, 2.0);
-            let [red, green, blue, _] = color.to_array();
-            egui::Color32::from_rgb(
-                (f32::from(red) * brightness) as u8,
-                (f32::from(green) * brightness) as u8,
-                (f32::from(blue) * brightness) as u8,
-            )
+            let index = (time / 6.0).floor() as usize % CYCLE_COLORS.len();
+            let phase = time.rem_euclid(6.0);
+            let brightness = if phase < 0.5 {
+                phase * 2.0
+            } else if phase > 5.5 {
+                (6.0 - phase) * 2.0
+            } else {
+                1.0
+            };
+            dim(CYCLE_COLORS[index], brightness)
         }
-        _ => egui::Color32::BLACK,
+        _ => INACTIVE,
     }
 }
 
-fn orbit(position: f32, time: f32, hue: f32, ice: bool) -> egui::Color32 {
-    let distance = (position - time * 0.22).rem_euclid(1.0);
-    let distance = distance.min(1.0 - distance);
-    let glow = (-distance * distance / 0.012).exp();
-    let saturation = if ice {
-        0.7 - glow * 0.62
+fn stepped_color(time: f32, duration: f32) -> egui::Color32 {
+    let index = (time / duration).floor() as usize % CYCLE_COLORS.len();
+    CYCLE_COLORS[index]
+}
+
+fn smooth_color(time: f32, duration: f32) -> egui::Color32 {
+    let step = time / duration;
+    let index = (step.floor() as usize) % SMOOTH_COLORS.len();
+    let next = (index + 1) % SMOOTH_COLORS.len();
+    mix(SMOOTH_COLORS[index], SMOOTH_COLORS[next], step.fract())
+}
+
+fn orbit_color(position: f32, time: f32, duration: f32) -> egui::Color32 {
+    let step = (time / duration).floor() as usize % ORBIT_COLORS.len();
+    let position_step = (position * ORBIT_COLORS.len() as f32).floor() as usize;
+    if position_step == step {
+        ORBIT_COLORS[step]
     } else {
-        0.82 - glow * 0.22
-    };
-    let brightness = 0.16 + glow * 0.84;
-    hsv(hue + position * 0.035, saturation, brightness)
+        INACTIVE
+    }
 }
 
-fn breathing(time: f32, speed: f32) -> f32 {
-    0.5 + 0.5 * (time * speed).sin()
+fn mix(from: egui::Color32, to: egui::Color32, fraction: f32) -> egui::Color32 {
+    let from = from.to_array();
+    let to = to.to_array();
+    let channel = |index: usize| {
+        (f32::from(from[index]) * (1.0 - fraction) + f32::from(to[index]) * fraction).round() as u8
+    };
+    egui::Color32::from_rgb(channel(0), channel(1), channel(2))
 }
 
-fn hsv(hue: f32, saturation: f32, value: f32) -> egui::Color32 {
-    let hue = hue.rem_euclid(1.0) * 6.0;
-    let sector = hue.floor() as i32;
-    let fraction = hue - hue.floor();
-    let p = value * (1.0 - saturation);
-    let q = value * (1.0 - saturation * fraction);
-    let t = value * (1.0 - saturation * (1.0 - fraction));
-    let (red, green, blue) = match sector {
-        0 => (value, t, p),
-        1 => (q, value, p),
-        2 => (p, value, t),
-        3 => (p, q, value),
-        4 => (t, p, value),
-        _ => (value, p, q),
-    };
-    let channel = |value: f32| (value.clamp(0.0, 1.0) * 255.0).round() as u8;
+fn dim(color: egui::Color32, brightness: f32) -> egui::Color32 {
+    let [red, green, blue, _] = color.to_array();
+    let channel = |value: u8| (f32::from(value) * brightness).round() as u8;
     egui::Color32::from_rgb(channel(red), channel(green), channel(blue))
 }
 
 fn card_label(effect: u8) -> (&'static str, &'static str) {
     match effect {
         0 => ("Light", "Off"),
-        1 => ("Rainbow", "cycle"),
-        2 => ("Fast", "rainbow"),
-        3 => ("Ocean", "cycle"),
-        4 => ("Violet", "orbit"),
-        5 => ("Ice", "orbit"),
-        6 => ("Breathing", "rainbow"),
-        7 => ("Rainbow", "steps"),
-        8 => ("Breathing", "violet orbit"),
+        1 => ("Color steps", "3s / color"),
+        2 => ("Smooth cycle", "1s transition"),
+        3 => ("Slow smooth", "3s transition"),
+        4 => ("Clockwise orbit", "1s / step"),
+        5 => ("Fast orbit", "0.5s / step"),
+        6 => ("Blinking cycle", "0.5s on/off"),
+        7 => ("Breathing cycle", "0.5s fades"),
+        8 => ("Slow breathing", "6s / color"),
         _ => unreachable!(),
     }
 }
@@ -224,14 +257,14 @@ fn card_label(effect: u8) -> (&'static str, &'static str) {
 pub fn label(effect: u8) -> String {
     let name = match effect {
         0 => return "Off".into(),
-        1 => "Rainbow cycle",
-        2 => "Fast rainbow",
-        3 => "Ocean cycle",
-        4 => "Violet orbit",
-        5 => "Ice orbit",
-        6 => "Breathing rainbow",
-        7 => "Rainbow steps",
-        8 => "Breathing violet orbit",
+        1 => "Color steps (3s per color)",
+        2 => "Smooth color cycle (1s transitions)",
+        3 => "Slow smooth color cycle (3s transitions)",
+        4 => "Clockwise color orbit (1s steps)",
+        5 => "Fast clockwise color orbit (0.5s steps)",
+        6 => "Blinking color cycle (0.5s on / 0.5s off)",
+        7 => "Breathing color cycle (0.5s fades)",
+        8 => "Slow breathing color cycle (6s per color)",
         _ => return format!("Off (mode {effect})"),
     };
     format!("{effect} · {name}")

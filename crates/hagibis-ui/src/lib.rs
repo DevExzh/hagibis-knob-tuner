@@ -285,7 +285,7 @@ impl eframe::App for SettingsApp {
                         self.set_led_effect(self.led_effect_input);
                     }
                 });
-                ui.small("Live previews are drawn in software to approximate the device effects. Choose one, then apply it. A green dot marks the effect read back from the device.");
+                ui.small("Live previews use the observed color order and timing. Choose one, then apply it. A green dot marks the effect read back from the device.");
                 ui.small("Hardware alternative: hold the bottom-left key for 3 seconds to toggle the light, or the bottom-right key for 3 seconds to select the next effect.");
             });
         });
