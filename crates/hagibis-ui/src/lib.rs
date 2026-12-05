@@ -1,9 +1,14 @@
+mod applications;
+mod effects;
+
 use anyhow::{Result, anyhow};
+use applications::ApplicationManager;
+use effects::EffectPreviews;
 use eframe::egui;
 use hagibis_core::application::ActiveApplication;
 use hagibis_core::config::{
-    Action, ApplicationProfile, Bindings, Config, Direction, RotationRule, SpeedBand,
-    TmuxDirection, TmuxOperation, config_path,
+    Action, Bindings, Config, Direction, RotationRule, SpeedBand, TmuxDirection, TmuxOperation,
+    config_path,
 };
 use hagibis_core::runtime::{Driver, RuntimeEvent};
 use std::collections::VecDeque;
@@ -23,6 +28,7 @@ pub fn run(config: Config) -> Result<()> {
         "HAGiBiS Knob Tuner",
         options,
         Box::new(move |_| {
+            let effect_previews = EffectPreviews::new();
             Ok(Box::new(SettingsApp {
                 config,
                 driver,
@@ -30,6 +36,8 @@ pub fn run(config: Config) -> Result<()> {
                 running: false,
                 logs: VecDeque::new(),
                 error: None,
+                applications: ApplicationManager::new(),
+                effect_previews,
                 selected_profile: None,
                 selected_control: 0,
                 selected_rotation: RotationSelection::default(),
@@ -49,6 +57,8 @@ struct SettingsApp {
     running: bool,
     logs: VecDeque<String>,
     error: Option<String>,
+    applications: ApplicationManager,
+    effect_previews: EffectPreviews,
     selected_profile: Option<usize>,
     selected_control: usize,
     selected_rotation: RotationSelection,
@@ -172,71 +182,6 @@ impl SettingsApp {
             ui.small("Detecting the foreground application…");
         }
     }
-
-    fn profile_selector(&mut self, ui: &mut egui::Ui) {
-        if self
-            .selected_profile
-            .is_some_and(|index| index >= self.config.profiles.len())
-        {
-            self.selected_profile = None;
-        }
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Editing:");
-            let selected_name = self
-                .selected_profile
-                .map(|index| self.config.profiles[index].name.clone())
-                .unwrap_or_else(|| "Global (all applications)".into());
-            egui::ComboBox::from_id_salt("profile-selector")
-                .selected_text(selected_name)
-                .show_ui(ui, |ui| {
-                    ui.selectable_value(&mut self.selected_profile, None, "Global");
-                    for (index, profile) in self.config.profiles.iter().enumerate() {
-                        ui.selectable_value(&mut self.selected_profile, Some(index), &profile.name);
-                    }
-                });
-            if ui.button("Add profile").clicked() {
-                let mut profile = ApplicationProfile::default();
-                if let Some(application) = &self.active_application {
-                    profile.name = format!("{} profile", application.name);
-                    profile.applications = vec![application_identifier(application)];
-                }
-                self.config.profiles.push(profile);
-                self.selected_profile = Some(self.config.profiles.len() - 1);
-            }
-            if ui.button("Ghostty + tmux preset").clicked() {
-                self.config
-                    .profiles
-                    .push(ApplicationProfile::ghostty_tmux());
-                self.selected_profile = Some(self.config.profiles.len() - 1);
-            }
-        });
-        if let Some(index) = self.selected_profile {
-            ui.horizontal(|ui| {
-                if ui
-                    .add_enabled(index > 0, egui::Button::new("Move up"))
-                    .clicked()
-                {
-                    self.config.profiles.swap(index, index - 1);
-                    self.selected_profile = Some(index - 1);
-                }
-                if ui
-                    .add_enabled(
-                        index + 1 < self.config.profiles.len(),
-                        egui::Button::new("Move down"),
-                    )
-                    .clicked()
-                {
-                    self.config.profiles.swap(index, index + 1);
-                    self.selected_profile = Some(index + 1);
-                }
-                if ui.button("Remove profile").clicked() {
-                    self.config.profiles.remove(index);
-                    self.selected_profile = None;
-                }
-            });
-        }
-        ui.small("Profiles are checked from top to bottom. Global bindings apply when none match.");
-    }
 }
 
 impl eframe::App for SettingsApp {
@@ -283,14 +228,17 @@ impl eframe::App for SettingsApp {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 self.application_summary(ui);
                 ui.separator();
-                self.profile_selector(ui);
+                self.applications.profile_selector(
+                    ui,
+                    &mut self.config.profiles,
+                    &mut self.selected_profile,
+                );
                 if let Some(index) = self.selected_profile {
                     let application = self.active_application.clone();
-                    profile_editor(
+                    self.applications.profile_editor(
                         ui,
                         &mut self.config.profiles[index],
                         application.as_ref(),
-                        index,
                     );
                 }
                 ui.separator();
@@ -312,119 +260,44 @@ impl eframe::App for SettingsApp {
                     );
                 }
                 ui.separator();
-                ui.heading("LED");
+                ui.heading("LED effects");
                 ui.horizontal_wrapped(|ui| {
                     ui.label("Current:");
                     ui.strong(match self.led_effect {
-                        Some(effect) => led_effect_label(effect),
+                        Some(effect) => effects::label(effect),
                         None => "Not read".into(),
                     });
                     if ui.button("Refresh").clicked() {
                         self.refresh_led_effect();
                     }
-                });
-                ui.horizontal_wrapped(|ui| {
                     if ui.button("Turn off").clicked() {
                         self.set_led_effect(0);
                     }
-                    egui::ComboBox::from_id_salt("led-effect-selector")
-                        .selected_text(led_effect_label(self.led_effect_input))
-                        .show_ui(ui, |ui| {
-                            for effect in 1..=8 {
-                                ui.selectable_value(
-                                    &mut self.led_effect_input,
-                                    effect,
-                                    led_effect_label(effect),
-                                );
-                            }
-                        });
-                    if ui.button("Apply effect").clicked() {
+                });
+                let previews = &self.effect_previews;
+                previews.selector(ui, &mut self.led_effect_input, self.led_effect);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(format!(
+                        "Selected: {}",
+                        effects::label(self.led_effect_input)
+                    ));
+                    if ui.button("Apply selected effect").clicked() {
                         self.set_led_effect(self.led_effect_input);
                     }
                 });
-                ui.small("Effects 1–8 are verified RGB modes. Effect 0 and values above 8 turn the light off. Names are descriptive, not official. Changes are read back from the device.");
+                ui.small("Live previews are drawn in software to approximate the device effects. Choose one, then apply it. A green dot marks the effect read back from the device.");
                 ui.small("Hardware alternative: hold the bottom-left key for 3 seconds to toggle the light, or the bottom-right key for 3 seconds to select the next effect.");
             });
         });
-    }
-}
-
-fn led_effect_label(effect: u8) -> String {
-    let name = match effect {
-        0 => return "Off".into(),
-        1 => "Rainbow cycle",
-        2 => "Fast rainbow",
-        3 => "Ocean cycle",
-        4 => "Violet orbit",
-        5 => "Ice orbit",
-        6 => "Breathing rainbow",
-        7 => "Rainbow steps",
-        8 => "Breathing violet orbit",
-        _ => return format!("Off (mode {effect})"),
-    };
-    format!("{effect} · {name}")
-}
-
-fn application_identifier(application: &ActiveApplication) -> String {
-    application.bundle_id.clone().unwrap_or_else(|| {
-        std::path::Path::new(&application.executable)
-            .file_stem()
-            .and_then(|name| name.to_str())
-            .unwrap_or(&application.name)
-            .to_owned()
-    })
-}
-
-fn profile_editor(
-    ui: &mut egui::Ui,
-    profile: &mut ApplicationProfile,
-    active_application: Option<&ActiveApplication>,
-    index: usize,
-) {
-    ui.group(|ui| {
-        ui.horizontal(|ui| {
-            ui.label("Profile name");
-            ui.text_edit_singleline(&mut profile.name);
-            ui.checkbox(&mut profile.enabled, "Enabled");
-        });
-        ui.label(
-            "Match application name, executable, or macOS bundle ID (exact, case-insensitive):",
+        let context = ui.ctx().clone();
+        let application = self.active_application.clone();
+        self.applications.show_picker(
+            &context,
+            &mut self.config.profiles,
+            &mut self.selected_profile,
+            application.as_ref(),
         );
-        let mut remove = None;
-        for (match_index, application) in profile.applications.iter_mut().enumerate() {
-            ui.horizontal(|ui| {
-                ui.add(
-                    egui::TextEdit::singleline(application)
-                        .id_salt(format!("profile-{index}-match-{match_index}"))
-                        .desired_width(330.0),
-                );
-                if ui.button("Remove").clicked() {
-                    remove = Some(match_index);
-                }
-            });
-        }
-        if let Some(index) = remove {
-            profile.applications.remove(index);
-        }
-        ui.horizontal(|ui| {
-            if ui.button("Add match").clicked() {
-                profile.applications.push(String::new());
-            }
-            if ui
-                .add_enabled(
-                    active_application.is_some(),
-                    egui::Button::new("Use foreground app"),
-                )
-                .clicked()
-                && let Some(application) = active_application
-            {
-                let identifier = application_identifier(application);
-                if !profile.applications.contains(&identifier) {
-                    profile.applications.push(identifier);
-                }
-            }
-        });
-    });
+    }
 }
 
 fn selected_control_name(control: usize) -> &'static str {

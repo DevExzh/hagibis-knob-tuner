@@ -1,4 +1,4 @@
-use crate::application::ActiveApplication;
+use crate::application::{ActiveApplication, ApplicationChoice, is_terminal_identifier};
 use anyhow::{Context, Result, bail, ensure};
 use atomicwrites::{AllowOverwrite, AtomicFile};
 use directories::ProjectDirs;
@@ -160,6 +160,7 @@ pub struct ApplicationProfile {
     pub name: String,
     pub enabled: bool,
     pub applications: Vec<String>,
+    pub terminal: bool,
     #[serde(flatten)]
     pub bindings: Bindings,
 }
@@ -170,55 +171,65 @@ impl Default for ApplicationProfile {
             name: "New application".into(),
             enabled: true,
             applications: vec!["Application name".into()],
+            terminal: false,
             bindings: Bindings::default(),
         }
     }
 }
 
 impl ApplicationProfile {
-    pub fn ghostty_tmux() -> Self {
+    pub fn for_application(application: &ApplicationChoice) -> Self {
+        Self {
+            name: application.name.clone(),
+            enabled: true,
+            applications: vec![application.identifier.clone()],
+            terminal: application.terminal,
+            bindings: Bindings::default(),
+        }
+    }
+
+    pub fn terminal_tmux(application: &ApplicationChoice) -> Self {
+        let mut profile = Self::for_application(application);
+        profile.apply_tmux_preset();
+        profile.name = format!("{} + tmux", application.name);
+        profile
+    }
+
+    pub fn apply_tmux_preset(&mut self) {
         let pane = |direction| Action::Tmux {
             operation: TmuxOperation::SelectPane { direction },
             fallback: None,
         };
-        Self {
-            name: "Ghostty + tmux".into(),
-            enabled: true,
-            applications: vec![
-                "com.mitchellh.ghostty".into(),
-                "Ghostty".into(),
-                "ghostty".into(),
-            ],
-            bindings: Bindings {
-                keys: [
-                    pane(TmuxDirection::Left),
-                    pane(TmuxDirection::Down),
-                    pane(TmuxDirection::Right),
-                    pane(TmuxDirection::Up),
-                ],
-                knob_press: Action::Tmux {
-                    operation: TmuxOperation::LastWindow,
-                    fallback: None,
-                },
-                clockwise: Action::Tmux {
-                    operation: TmuxOperation::NextWindow,
-                    fallback: None,
-                },
-                counter_clockwise: Action::Tmux {
-                    operation: TmuxOperation::PreviousWindow,
-                    fallback: None,
-                },
-                pressed_clockwise: None,
-                pressed_counter_clockwise: None,
-                rotation_rules: Vec::new(),
-                acceleration: Acceleration {
-                    slow_repeat: 1,
-                    medium_repeat: 1,
-                    fast_repeat: 1,
-                    ..Acceleration::default()
-                },
-            },
-        }
+        self.terminal = true;
+        self.bindings.keys = [
+            pane(TmuxDirection::Left),
+            pane(TmuxDirection::Down),
+            pane(TmuxDirection::Right),
+            pane(TmuxDirection::Up),
+        ];
+        self.bindings.knob_press = Action::Tmux {
+            operation: TmuxOperation::LastWindow,
+            fallback: None,
+        };
+        self.bindings.clockwise = Action::Tmux {
+            operation: TmuxOperation::NextWindow,
+            fallback: None,
+        };
+        self.bindings.counter_clockwise = Action::Tmux {
+            operation: TmuxOperation::PreviousWindow,
+            fallback: None,
+        };
+        self.bindings.acceleration.slow_repeat = 1;
+        self.bindings.acceleration.medium_repeat = 1;
+        self.bindings.acceleration.fast_repeat = 1;
+    }
+
+    pub fn is_terminal(&self) -> bool {
+        self.terminal
+            || self
+                .applications
+                .iter()
+                .any(|identifier| is_terminal_identifier(identifier))
     }
 
     pub fn matches(&self, application: &ActiveApplication) -> bool {

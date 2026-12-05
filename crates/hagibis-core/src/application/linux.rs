@@ -1,4 +1,5 @@
-use super::ActiveApplication;
+use super::{ActiveApplication, ApplicationChoice};
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use x11rb::connection::Connection;
 use x11rb::protocol::xproto::{Atom, AtomEnum, ConnectionExt, Window};
@@ -12,6 +13,77 @@ struct Detector {
 }
 
 static DETECTOR: Mutex<Option<Detector>> = Mutex::new(None);
+
+pub fn discover() -> Vec<ApplicationChoice> {
+    let mut roots = vec![
+        PathBuf::from("/usr/share/applications"),
+        PathBuf::from("/usr/local/share/applications"),
+        PathBuf::from("/var/lib/flatpak/exports/share/applications"),
+    ];
+    if let Some(data) = std::env::var_os("XDG_DATA_HOME") {
+        roots.push(PathBuf::from(data).join("applications"));
+    } else if let Some(home) = std::env::var_os("HOME") {
+        let home = PathBuf::from(home);
+        roots.push(home.join(".local/share/applications"));
+        roots.push(home.join(".local/share/flatpak/exports/share/applications"));
+    }
+    roots
+        .iter()
+        .flat_map(|root| std::fs::read_dir(root).into_iter().flatten().flatten())
+        .filter_map(|entry| {
+            let path = entry.path();
+            (path
+                .extension()
+                .is_some_and(|extension| extension == "desktop"))
+            .then_some(path)
+        })
+        .filter_map(|path| desktop_application(&path))
+        .collect()
+}
+
+fn desktop_application(path: &Path) -> Option<ApplicationChoice> {
+    let contents = std::fs::read_to_string(path).ok()?;
+    let mut in_entry = false;
+    let mut name = None;
+    let mut executable = None;
+    let mut fallback_executable = None;
+    let mut hidden = false;
+    for line in contents.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_entry = line == "[Desktop Entry]";
+            continue;
+        }
+        if !in_entry {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        match key {
+            "Name" => name = Some(value.to_owned()),
+            "Exec" => executable = desktop_executable(value),
+            "TryExec" => fallback_executable = desktop_executable(value),
+            "NoDisplay" | "Hidden" if value == "true" => hidden = true,
+            _ => {}
+        }
+    }
+    if hidden {
+        return None;
+    }
+    let executable = executable.or(fallback_executable)?;
+    Some(ApplicationChoice::new(name?, executable, None))
+}
+
+fn desktop_executable(command: &str) -> Option<String> {
+    command.split_whitespace().find_map(|part| {
+        let part = part.trim_matches(['\"', '\'']);
+        (part != "env"
+            && !part.starts_with(['-', '%'])
+            && !(part.contains('=') && !part.starts_with('/')))
+        .then(|| part.to_owned())
+    })
+}
 
 pub fn current() -> Option<ActiveApplication> {
     let mut detector = DETECTOR.lock().ok()?;

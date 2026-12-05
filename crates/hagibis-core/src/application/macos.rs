@@ -1,5 +1,7 @@
-use super::ActiveApplication;
-use std::ffi::{CStr, c_void};
+use super::{ActiveApplication, ApplicationChoice};
+use std::ffi::{CStr, CString, c_void};
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
 
 type Ref = *mut c_void;
 
@@ -21,6 +23,17 @@ unsafe extern "C" {
     fn CFDictionaryGetValue(dictionary: Ref, key: Ref) -> Ref;
     fn CFNumberGetValue(number: Ref, number_type: isize, value: Ref) -> u8;
     fn CFStringGetCString(string: Ref, buffer: *mut i8, size: isize, encoding: u32) -> u8;
+    fn CFStringCreateWithCString(allocator: Ref, string: *const i8, encoding: u32) -> Ref;
+    fn CFURLCreateWithFileSystemPath(
+        allocator: Ref,
+        path: Ref,
+        style: isize,
+        is_directory: u8,
+    ) -> Ref;
+    fn CFURLCopyFileSystemPath(url: Ref, style: isize) -> Ref;
+    fn CFBundleCreate(allocator: Ref, bundle_url: Ref) -> Ref;
+    fn CFBundleGetIdentifier(bundle: Ref) -> Ref;
+    fn CFBundleCopyExecutableURL(bundle: Ref) -> Ref;
     fn CFRelease(object: Ref);
 }
 
@@ -56,6 +69,81 @@ pub fn current() -> Option<ActiveApplication> {
         };
         send(pool, c"drain");
         result
+    }
+}
+
+pub fn discover() -> Vec<ApplicationChoice> {
+    let mut paths = Vec::new();
+    collect_bundles(Path::new("/Applications"), 1, &mut paths);
+    collect_bundles(Path::new("/System/Applications"), 1, &mut paths);
+    if let Some(home) = std::env::var_os("HOME") {
+        collect_bundles(&PathBuf::from(home).join("Applications"), 1, &mut paths);
+    }
+    paths
+        .iter()
+        .filter_map(|path| application_from_bundle(path))
+        .collect()
+}
+
+fn collect_bundles(directory: &Path, depth: u8, bundles: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if entry.file_name().to_string_lossy().starts_with('.') {
+            continue;
+        }
+        let path = entry.path();
+        if path.extension().is_some_and(|extension| extension == "app") {
+            bundles.push(path);
+        } else if depth > 0 && entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            collect_bundles(&path, depth - 1, bundles);
+        }
+    }
+}
+
+fn application_from_bundle(path: &Path) -> Option<ApplicationChoice> {
+    let name = path.file_stem()?.to_string_lossy().into_owned();
+    let path = CString::new(path.as_os_str().as_bytes()).ok()?;
+    unsafe {
+        let path_string =
+            CFStringCreateWithCString(std::ptr::null_mut(), path.as_ptr(), 0x0800_0100);
+        if path_string.is_null() {
+            return Some(ApplicationChoice::new(name, String::new(), None));
+        }
+        let url = CFURLCreateWithFileSystemPath(std::ptr::null_mut(), path_string, 0, 1);
+        let bundle = if url.is_null() {
+            std::ptr::null_mut()
+        } else {
+            CFBundleCreate(std::ptr::null_mut(), url)
+        };
+        let result = if bundle.is_null() {
+            None
+        } else {
+            let bundle_id = cf_string(CFBundleGetIdentifier(bundle));
+            let executable_url = CFBundleCopyExecutableURL(bundle);
+            let executable_path = if executable_url.is_null() {
+                std::ptr::null_mut()
+            } else {
+                CFURLCopyFileSystemPath(executable_url, 0)
+            };
+            let executable = cf_string(executable_path).unwrap_or_default();
+            if !executable_path.is_null() {
+                CFRelease(executable_path);
+            }
+            if !executable_url.is_null() {
+                CFRelease(executable_url);
+            }
+            Some(ApplicationChoice::new(name.clone(), executable, bundle_id))
+        };
+        if !bundle.is_null() {
+            CFRelease(bundle);
+        }
+        if !url.is_null() {
+            CFRelease(url);
+        }
+        CFRelease(path_string);
+        Some(result.unwrap_or_else(|| ApplicationChoice::new(name, String::new(), None)))
     }
 }
 

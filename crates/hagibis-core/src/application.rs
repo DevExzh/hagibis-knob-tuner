@@ -11,6 +11,84 @@ pub struct ActiveApplication {
     pub bundle_id: Option<String>,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ApplicationChoice {
+    pub name: String,
+    pub identifier: String,
+    pub executable: String,
+    pub terminal: bool,
+}
+
+impl ApplicationChoice {
+    pub fn new(name: String, executable: String, bundle_id: Option<String>) -> Self {
+        let identifier = bundle_id
+            .filter(|identifier| !identifier.is_empty())
+            .or_else(|| {
+                std::path::Path::new(&executable)
+                    .file_stem()
+                    .and_then(|name| name.to_str())
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| name.clone());
+        let terminal = is_terminal_identifier(&format!("{} {} {}", name, executable, identifier));
+        Self {
+            name,
+            identifier,
+            executable,
+            terminal,
+        }
+    }
+}
+
+impl From<&ActiveApplication> for ApplicationChoice {
+    fn from(application: &ActiveApplication) -> Self {
+        Self::new(
+            application.name.clone(),
+            application.executable.clone(),
+            application.bundle_id.clone(),
+        )
+    }
+}
+
+pub fn is_terminal_identifier(identifier: &str) -> bool {
+    let identifier = identifier.to_lowercase();
+    [
+        "terminal",
+        "iterm",
+        "ghostty",
+        "alacritty",
+        "kitty",
+        "wezterm",
+        "konsole",
+        "xterm",
+        "urxvt",
+        "foot",
+        "tilix",
+        "terminator",
+        "hyper",
+        "tabby",
+        "warp",
+        "powershell",
+        "pwsh",
+    ]
+    .iter()
+    .any(|name| identifier.contains(name))
+        || ["wt", "cmd", "st"].iter().any(|name| {
+            identifier
+                .rsplit(['/', '\\', '.', ' '])
+                .next()
+                .is_some_and(|part| part == *name)
+        })
+}
+
+pub fn available() -> Vec<ApplicationChoice> {
+    let mut applications = discover();
+    applications.sort_by_key(|application| application.name.to_lowercase());
+    let mut identifiers = std::collections::HashSet::new();
+    applications.retain(|application| identifiers.insert(application.identifier.to_lowercase()));
+    applications
+}
+
 pub fn spawn(shared: Weak<Shared>) -> std::io::Result<()> {
     std::thread::Builder::new()
         .name("hagibis-application".into())
@@ -49,19 +127,24 @@ pub fn spawn(shared: Weak<Shared>) -> std::io::Result<()> {
 #[cfg(target_os = "macos")]
 mod macos;
 #[cfg(target_os = "macos")]
-pub use macos::current;
+pub use macos::{current, discover};
 
 #[cfg(target_os = "windows")]
 mod windows;
 #[cfg(target_os = "windows")]
-pub use windows::current;
+pub use windows::{current, discover};
 
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
-pub use linux::current;
+pub use linux::{current, discover};
 
 #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 pub fn current() -> Option<ActiveApplication> {
     None
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+pub fn discover() -> Vec<ApplicationChoice> {
+    Vec::new()
 }

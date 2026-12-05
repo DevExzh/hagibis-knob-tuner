@@ -31,6 +31,7 @@ enum Command {
     },
     CheckConfig,
     CurrentApp,
+    Applications,
     SelfCheck,
     Monitor,
     MonitorInput {
@@ -125,6 +126,17 @@ fn main() -> Result<()> {
             }
             None => println!("No foreground application detected"),
         },
+        Command::Applications => {
+            for application in hagibis_core::application::available() {
+                println!(
+                    "name={} identifier={} terminal={} executable={}",
+                    application.name,
+                    application.identifier,
+                    application.terminal,
+                    application.executable
+                );
+            }
+        }
         Command::MonitorInput { seconds } => monitor_input(&api, seconds)?,
         Command::MonitorApps { seconds } => monitor_applications(seconds)?,
         Command::SetKey { zone, function } => {
@@ -311,19 +323,27 @@ fn self_check() -> Result<()> {
     anyhow::ensure!(matches!(inherited.action, Action::VolumeUp));
     println!("mapping: pressed rotation overrides, acceleration, and inheritance match");
 
-    use hagibis_core::application::ActiveApplication;
+    use hagibis_core::application::{ActiveApplication, ApplicationChoice};
     use hagibis_core::config::{ApplicationProfile, TmuxDirection, TmuxOperation};
-    config.profiles.push(ApplicationProfile::ghostty_tmux());
+    let application_choice = ApplicationChoice::new(
+        "iTerm2".into(),
+        "/Applications/iTerm.app/Contents/MacOS/iTerm2".into(),
+        Some("com.googlecode.iterm2".into()),
+    );
+    anyhow::ensure!(application_choice.terminal);
+    config
+        .profiles
+        .push(ApplicationProfile::terminal_tmux(&application_choice));
     let serialized = toml::to_string_pretty(&config)?;
     let restored: Config = toml::from_str(&serialized)?;
     restored.validate()?;
-    let ghostty = ActiveApplication {
+    let terminal = ActiveApplication {
         process_id: 123,
-        name: "Ghostty".into(),
-        executable: "/Applications/Ghostty.app/Contents/MacOS/ghostty".into(),
-        bundle_id: Some("com.mitchellh.ghostty".into()),
+        name: "iTerm2".into(),
+        executable: "/Applications/iTerm.app/Contents/MacOS/iTerm2".into(),
+        bundle_id: Some("com.googlecode.iterm2".into()),
     };
-    let mapping = restored.mapping(Some(&ghostty));
+    let mapping = restored.mapping(Some(&terminal));
     anyhow::ensure!(mapping.profile_id == Some(0));
     let routed = mapper
         .handle(InputEvent::Press(Control::Key(0)), mapping)
@@ -337,7 +357,7 @@ fn self_check() -> Result<()> {
             ..
         }
     ));
-    anyhow::ensure!(routed.reason.starts_with("Ghostty + tmux:"));
+    anyhow::ensure!(routed.reason.starts_with("iTerm2 + tmux:"));
     let other = ActiveApplication {
         process_id: 456,
         name: "TextEdit".into(),
@@ -345,7 +365,7 @@ fn self_check() -> Result<()> {
         bundle_id: Some("com.apple.TextEdit".into()),
     };
     anyhow::ensure!(restored.mapping(Some(&other)).profile_id.is_none());
-    println!("profiles: TOML round-trip, Ghostty routing, and global fallback match");
+    println!("profiles: TOML round-trip, generic terminal routing, and global fallback match");
     Ok(())
 }
 

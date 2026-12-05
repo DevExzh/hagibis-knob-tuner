@@ -13,12 +13,25 @@ esac
 
 mode=${1:-all}
 case "$mode" in
-    all | two-key | pressed-knob | pressed-actions | led | led-software | led-modes | storage | app-profiles | app-fallback) ;;
+    all | two-key | pressed-knob | pressed-actions | led | led-software | led-modes | storage | app-profiles | terminal-tmux | app-fallback) ;;
     *)
-        printf 'Usage: %s [all|two-key|pressed-knob|pressed-actions|led|led-software|led-modes|storage|app-profiles|app-fallback]\n' "$0" >&2
+        printf 'Usage: %s [all|two-key|pressed-knob|pressed-actions|led|led-software|led-modes|storage|app-profiles|terminal-tmux|app-fallback]\n' "$0" >&2
         exit 2
         ;;
 esac
+
+test_app_name='Ghostty'
+test_profile_name='Ghostty + tmux'
+test_profile_applications='["com.mitchellh.ghostty", "Ghostty", "ghostty"]'
+if [[ "$mode" == terminal-tmux ]]; then
+    if [[ $(uname -s) != Darwin ]]; then
+        printf 'The terminal-tmux guided test currently requires macOS Terminal.\n' >&2
+        exit 2
+    fi
+    test_app_name='Terminal'
+    test_profile_name='Terminal + tmux'
+    test_profile_applications='["com.apple.Terminal", "Terminal"]'
+fi
 
 if pgrep -fl '/Applications/Hagibis.app/' || pgrep -fl 'target/release/hagibis'; then
     printf '\nQuit the stock app and other HAGiBiS driver instances before testing.\n' >&2
@@ -434,7 +447,7 @@ setup_tmux() {
     tmux select-pane -t "$right_pane"
     printf '\nCreated an isolated tmux session named %s.\n' "$tmux_session"
     printf 'It has windows one/two/three and two side-by-side panes in window one.\n'
-    printf 'Open a separate Ghostty window or tab and run:\n\n'
+    printf 'Open a separate %s window or tab and run:\n\n' "$test_app_name"
     printf '  tmux attach-session -t %s\n\n' "$tmux_session"
     read_reply 'Attach it, return to this script, then press Return [q=quit]: '
     if [[ "$reply" == q || "$reply" == Q ]]; then
@@ -446,44 +459,44 @@ setup_tmux() {
 check_app_profiles() {
     tmux select-window -t "$tmux_session:one"
     tmux select-pane -t "$right_pane"
-    check_action 'Ghostty profile: left pane' \
+    check_action "$test_app_name profile: left pane" \
         'In the attached tmux window, press the top-left hub key, then return to this script.' \
-        'Ghostty + tmux: key 1 ×1: tmux: left pane' 1 \
+        "$test_profile_name: key 1 ×1: tmux: left pane" 1 \
         'Did tmux select the pane to the left without a prefix?' || true
     if ! "$aborted"; then
-        check_action 'Ghostty profile: right pane' \
+        check_action "$test_app_name profile: right pane" \
             'In the attached tmux window, press the bottom-right hub key, then return to this script.' \
-            'Ghostty + tmux: key 3 ×1: tmux: right pane' 3 \
+            "$test_profile_name: key 3 ×1: tmux: right pane" 3 \
             'Did tmux select the pane to the right without a prefix?' || true
     fi
     if ! "$aborted"; then
         tmux select-window -t "$tmux_session:one"
-        check_action 'Ghostty profile: next window' \
+        check_action "$test_app_name profile: next window" \
             'Wait two seconds. In tmux window one, rotate clockwise one detent, then return here.' \
-            'Ghostty + tmux: slow rotation ×1: tmux: next window' 6 \
+            "$test_profile_name: slow rotation ×1: tmux: next window" 6 \
             'Did tmux switch to window two without a prefix?' || true
     fi
     if ! "$aborted"; then
         tmux select-window -t "$tmux_session:two"
-        check_action 'Ghostty profile: previous window' \
+        check_action "$test_app_name profile: previous window" \
             'Wait two seconds. In tmux window two, rotate counterclockwise one detent, then return here.' \
-            'Ghostty + tmux: slow rotation ×1: tmux: previous window' 5 \
+            "$test_profile_name: slow rotation ×1: tmux: previous window" 5 \
             'Did tmux switch back to window one without a prefix?' || true
     fi
     if ! "$aborted"; then
         tmux select-window -t "$tmux_session:one"
         tmux select-window -t "$tmux_session:two"
         tmux select-window -t "$tmux_session:one"
-        check_action 'Ghostty profile: last window' \
+        check_action "$test_app_name profile: last window" \
             'In the attached tmux window, press and release the knob, then return here.' \
-            'Ghostty + tmux: knob press ×1: tmux: last window' 0 \
+            "$test_profile_name: knob press ×1: tmux: last window" 0 \
             'Did tmux switch to the previously active window without a prefix?' || true
     fi
     if ! "$aborted"; then
-        check_action 'Non-Ghostty global fallback' \
-            'Switch to TextEdit or another non-Ghostty app. Press the top-right hub key there, then return here.' \
+        check_action "Non-$test_app_name global fallback" \
+            "Switch to TextEdit or another non-$test_app_name app. Press the top-right hub key there, then return here." \
             'key 4 ×1: Scroll (0, 0)' 4 \
-            'Was a non-Ghostty app active, with only the harmless global action logged?' || true
+            "Was a non-$test_app_name app active, with only the harmless global action logged?" || true
     fi
 }
 
@@ -596,13 +609,14 @@ repeat = 1
 EOF
 fi
 
-if [[ "$mode" == app-profiles || "$mode" == app-fallback ]]; then
-    cat >> "$config" <<'EOF'
+if [[ "$mode" == app-profiles || "$mode" == terminal-tmux || "$mode" == app-fallback ]]; then
+    cat >> "$config" <<EOF
 
 [[profiles]]
-name = "Ghostty + tmux"
+name = "$test_profile_name"
 enabled = true
-applications = ["com.mitchellh.ghostty", "Ghostty", "ghostty"]
+applications = $test_profile_applications
+terminal = true
 keys = [
     { Tmux = { operation = { SelectPane = { direction = "Left" } } } },
     { Tmux = { operation = { SelectPane = { direction = "Down" } } } },
@@ -631,8 +645,8 @@ if [[ "$mode" == led-software || "$mode" == led-modes ]]; then
     printf 'The script restores the original RGB effect on exit.\n'
 else
     printf '\nThis test changes device assignments temporarily, but not your saved settings.\n'
-    if [[ "$mode" == app-profiles ]]; then
-        printf 'Ghostty actions control only the isolated tmux session; other apps use harmless test actions.\n'
+    if [[ "$mode" == app-profiles || "$mode" == terminal-tmux ]]; then
+        printf '%s actions control only the isolated tmux session; other apps use harmless test actions.\n' "$test_app_name"
         printf 'You will switch between the test tmux window, another app, and this script.\n'
     elif [[ "$mode" == app-fallback ]]; then
         printf 'The non-Ghostty action is a zero-distance scroll: no visible effect is expected.\n'
@@ -661,7 +675,7 @@ while IFS= read -r entry; do
 done < "$original"
 printf 'Saved all nine original assignments.\n'
 
-if [[ "$mode" == app-profiles ]] && ! setup_tmux; then
+if [[ "$mode" == app-profiles || "$mode" == terminal-tmux ]] && ! setup_tmux; then
     if "$aborted"; then
         record UNVERIFIED 'tmux practice session setup (aborted)'
     else
@@ -709,7 +723,7 @@ if start_driver; then
         check_action 'Direct pressed clockwise binding' 'Hold the knob down, rotate clockwise one detent, then release the knob.' 'slow pressed clockwise rotation ×1: Scroll (0, 0)' 8 || true
         if ! "$aborted"; then check_action 'Direct pressed counterclockwise binding' 'Hold the knob down, rotate counterclockwise one detent, then release the knob.' 'slow pressed counterclockwise rotation ×1: Scroll (0, 0)' 7 || true; fi
     fi
-    if [[ "$mode" == app-profiles ]] && ! "$aborted"; then
+    if [[ "$mode" == app-profiles || "$mode" == terminal-tmux ]] && ! "$aborted"; then
         check_app_profiles
     fi
     if [[ "$mode" == app-fallback ]] && ! "$aborted"; then
