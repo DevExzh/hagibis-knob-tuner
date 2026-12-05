@@ -11,6 +11,7 @@ use std::path::PathBuf;
 #[serde(default)]
 pub struct Config {
     pub format_version: u32,
+    pub language: Option<String>,
     #[serde(flatten)]
     pub bindings: Bindings,
     pub profiles: Vec<ApplicationProfile>,
@@ -20,6 +21,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             format_version: 1,
+            language: None,
             bindings: Bindings::default(),
             profiles: Vec::new(),
         }

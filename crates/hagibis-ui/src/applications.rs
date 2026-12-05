@@ -1,3 +1,4 @@
+use crate::i18n::{Language, tr};
 use eframe::egui;
 use hagibis_core::application::{
     ActiveApplication, ApplicationChoice, ApplicationIcon, available, is_terminal_identifier,
@@ -63,20 +64,22 @@ impl ApplicationManager {
         ui: &mut egui::Ui,
         profiles: &mut Vec<ApplicationProfile>,
         selected_profile: &mut Option<usize>,
+        language: Language,
     ) {
+        let t = |text| tr(language, text);
         self.poll_icons(ui.ctx());
         if selected_profile.is_some_and(|index| index >= profiles.len()) {
             *selected_profile = None;
         }
-        ui.heading("Applications");
+        ui.heading(t("Applications"));
         egui::ScrollArea::horizontal()
             .max_height(82.0)
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     if application_card(
                         ui,
-                        "All apps",
-                        "Global rules",
+                        t("All apps"),
+                        t("Global rules"),
                         None,
                         "ALL",
                         selected_profile.is_none(),
@@ -94,11 +97,11 @@ impl ApplicationManager {
                             .map(|initial| initial.to_uppercase().collect::<String>())
                             .unwrap_or_else(|| "A".into());
                         let subtitle = if !profile.enabled {
-                            "Disabled"
+                            t("Disabled")
                         } else if profile.is_terminal() {
-                            "Terminal"
+                            t("Terminal")
                         } else {
-                            "Application"
+                            t("Application")
                         };
                         let application = self.application_for_profile(profile).cloned();
                         let icon = application
@@ -118,16 +121,8 @@ impl ApplicationManager {
                             *selected_profile = Some(index);
                         }
                     }
-                    if application_card(
-                        ui,
-                        "Add application",
-                        "New profile",
-                        None,
-                        "+",
-                        false,
-                        true,
-                    )
-                    .clicked()
+                    if application_card(ui, t("Add"), t("New profile"), None, "+", false, true)
+                        .clicked()
                     {
                         self.search.clear();
                         self.picker = Some(PickerTarget::NewProfile);
@@ -137,26 +132,29 @@ impl ApplicationManager {
         if let Some(index) = *selected_profile {
             ui.horizontal(|ui| {
                 if ui
-                    .add_enabled(index > 0, egui::Button::new("Move left"))
+                    .add_enabled(index > 0, egui::Button::new(t("Move left")))
                     .clicked()
                 {
                     profiles.swap(index, index - 1);
                     *selected_profile = Some(index - 1);
                 }
                 if ui
-                    .add_enabled(index + 1 < profiles.len(), egui::Button::new("Move right"))
+                    .add_enabled(
+                        index + 1 < profiles.len(),
+                        egui::Button::new(t("Move right")),
+                    )
                     .clicked()
                 {
                     profiles.swap(index, index + 1);
                     *selected_profile = Some(index + 1);
                 }
-                if ui.button("Remove profile").clicked() {
+                if ui.button(t("Remove profile")).clicked() {
                     profiles.remove(index);
                     *selected_profile = None;
                 }
             });
         }
-        ui.small("Choose an application to edit its rules. Profiles are matched from left to right; Global is the fallback.");
+        ui.small(t("Choose an application to edit its rules. Profiles are matched from left to right; Global is the fallback."));
     }
 
     pub fn profile_editor(
@@ -164,16 +162,18 @@ impl ApplicationManager {
         ui: &mut egui::Ui,
         profile: &mut ApplicationProfile,
         active_application: Option<&ActiveApplication>,
+        language: Language,
     ) {
+        let t = |text| tr(language, text);
         let mut remove = None;
         let mut apply_tmux = false;
         ui.group(|ui| {
             ui.horizontal(|ui| {
-                ui.label("Profile name");
+                ui.label(t("Profile name"));
                 ui.text_edit_singleline(&mut profile.name);
-                ui.checkbox(&mut profile.enabled, "Enabled");
+                ui.checkbox(&mut profile.enabled, t("Enabled"));
             });
-            ui.label("Apply these rules to:");
+            ui.label(t("Apply these rules to:"));
             ui.horizontal_wrapped(|ui| {
                 for (match_index, identifier) in profile.applications.iter().enumerate() {
                     let application = self.application(identifier).cloned();
@@ -194,7 +194,7 @@ impl ApplicationManager {
                                     profile.applications.len() > 1,
                                     egui::Button::new("×").small(),
                                 )
-                                .on_hover_text("Remove application")
+                                .on_hover_text(t("Remove application"))
                                 .clicked()
                             {
                                 remove = Some(match_index);
@@ -202,14 +202,14 @@ impl ApplicationManager {
                         });
                     });
                 }
-                if ui.button("Add application").clicked() {
+                if ui.button(t("Add application")).clicked() {
                     self.search.clear();
                     self.picker = Some(PickerTarget::SelectedProfile);
                 }
                 if ui
                     .add_enabled(
                         active_application.is_some(),
-                        egui::Button::new("Use foreground"),
+                        egui::Button::new(t("Use foreground")),
                     )
                     .clicked()
                     && let Some(application) = active_application
@@ -229,23 +229,23 @@ impl ApplicationManager {
                     .iter()
                     .any(|identifier| is_terminal_identifier(identifier))
                 {
-                    ui.label("Terminal application detected");
+                    ui.label(t("Terminal application detected"));
                 } else {
-                    ui.checkbox(&mut profile.terminal, "Terminal application");
+                    ui.checkbox(&mut profile.terminal, t("Terminal application"));
                 }
             });
             if profile.is_terminal() {
                 ui.separator();
                 ui.horizontal_wrapped(|ui| {
                     ui.vertical(|ui| {
-                        ui.strong("tmux navigation");
-                        ui.small("Keys select panes · rotation switches windows · knob press selects the last window");
+                        ui.strong(t("tmux navigation"));
+                        ui.small(t("Keys select panes · rotation switches windows · knob press selects the last window"));
                     });
-                    if ui.button("Apply tmux preset").clicked() {
+                    if ui.button(t("Apply tmux preset")).clicked() {
                         apply_tmux = true;
                     }
                 });
-                ui.small("The preset updates basic bindings and repeat counts. Advanced chord, speed, and pressed-rotation rules are preserved.");
+                ui.small(t("The preset updates basic bindings and repeat counts. Advanced chord, speed, and pressed-rotation rules are preserved."));
             }
         });
         if let Some(index) = remove {
@@ -262,7 +262,9 @@ impl ApplicationManager {
         profiles: &mut Vec<ApplicationProfile>,
         selected_profile: &mut Option<usize>,
         active_application: Option<&ActiveApplication>,
+        language: Language,
     ) {
+        let t = |text| tr(language, text);
         self.poll_icons(context);
         self.merge_foreground(active_application);
         let Some(target) = self.picker else {
@@ -271,11 +273,14 @@ impl ApplicationManager {
         let mut open = true;
         let mut selection = None;
         let mut refresh = false;
-        egui::Window::new(match target {
-            PickerTarget::NewProfile => "Add application profile",
-            PickerTarget::SelectedProfile => "Add application to profile",
-            PickerTarget::LaunchAction => "Choose application to launch",
-        })
+        egui::Window::new(tr(
+            language,
+            match target {
+                PickerTarget::NewProfile => "Add application profile",
+                PickerTarget::SelectedProfile => "Add application to profile",
+                PickerTarget::LaunchAction => "Choose application to launch",
+            },
+        ))
         .id(egui::Id::unique("application-picker"))
         .collapsible(false)
         .resizable(true)
@@ -286,22 +291,25 @@ impl ApplicationManager {
                 ui.add(
                     egui::TextEdit::singleline(&mut self.search)
                         .desired_width(350.0)
-                        .hint_text("Search applications"),
+                        .hint_text(t("Search applications")),
                 );
-                if ui.button("Refresh").clicked() {
+                if ui.button(t("Refresh")).clicked() {
                     refresh = true;
                 }
             });
             if let Some(application) = active_application {
                 let choice = ApplicationChoice::from(application);
-                if ui.button(format!("Use foreground: {}", choice.name)).clicked() {
+                if ui
+                    .button(t("Use foreground: {}").replace("{}", &choice.name))
+                    .clicked()
+                {
                     selection = Some((choice, false));
                 }
             }
             if cfg!(target_os = "windows") {
-                ui.small("Running applications are listed. Use a custom executable name below for another app.");
+                ui.small(t("Running applications are listed. Use a custom executable name below for another app."));
             } else {
-                ui.small("Select an installed application, or enter a custom identifier below.");
+                ui.small(t("Select an installed application, or enter a custom identifier below."));
             }
             ui.separator();
             let search = self.search.trim().to_lowercase();
@@ -318,7 +326,7 @@ impl ApplicationManager {
                 .cloned()
                 .collect();
             if matches.is_empty() {
-                ui.label("No matching applications");
+                ui.label(t("No matching applications"));
             }
             egui::ScrollArea::vertical()
                 .max_height(360.0)
@@ -337,7 +345,7 @@ impl ApplicationManager {
                                 ui.horizontal(|ui| {
                                     ui.strong(&application.name);
                                     if application.terminal {
-                                        ui.small("Terminal");
+                                        ui.small(t("Terminal"));
                                     }
                                 });
                                 ui.small(&application.identifier);
@@ -347,9 +355,9 @@ impl ApplicationManager {
                                 |ui| {
                                     if ui
                                         .button(if matches!(target, PickerTarget::LaunchAction) {
-                                            "Select"
+                                            t("Select")
                                         } else {
-                                            "Add"
+                                            t("Add")
                                         })
                                         .clicked()
                                     {
@@ -357,7 +365,7 @@ impl ApplicationManager {
                                     }
                                     if !matches!(target, PickerTarget::LaunchAction)
                                         && application.terminal
-                                        && ui.button("Add + tmux").clicked()
+                                        && ui.button(t("Add + tmux")).clicked()
                                     {
                                         selection = Some((application.clone(), true));
                                     }
@@ -370,7 +378,7 @@ impl ApplicationManager {
             let custom = self.search.trim().to_owned();
             if !custom.is_empty()
                 && ui
-                    .button(format!("Add “{custom}” as a custom application"))
+                    .button(t("Add “{}” as a custom application").replace("{}", &custom))
                     .clicked()
             {
                 let choice = ApplicationChoice::new(custom.clone(), custom, None);

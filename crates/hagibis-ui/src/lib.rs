@@ -1,5 +1,6 @@
 mod applications;
 mod effects;
+mod i18n;
 
 use anyhow::{Result, anyhow};
 use applications::ApplicationManager;
@@ -11,10 +12,50 @@ use hagibis_core::config::{
     TmuxOperation, config_path,
 };
 use hagibis_core::runtime::{Driver, RuntimeEvent};
+use i18n::{Language, action_label, tr};
 use std::collections::VecDeque;
 use std::time::Duration;
 
-pub fn run(config: Config) -> Result<()> {
+fn configure_fonts(context: &egui::Context) {
+    let candidates = [
+        "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+        "/System/Library/Fonts/Hiragino Sans GB.ttc",
+        "/System/Library/Fonts/Supplemental/Songti.ttc",
+        "C:\\Windows\\Fonts\\msyh.ttc",
+        "C:\\Windows\\Fonts\\simsun.ttc",
+        "C:\\Windows\\Fonts\\meiryo.ttc",
+        "C:\\Windows\\Fonts\\malgun.ttf",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+        "/usr/share/fonts/truetype/droid/DroidSansFallbackFull.ttf",
+        "/usr/share/fonts/truetype/arphic/uming.ttc",
+    ];
+    for path in candidates {
+        let Ok(bytes) = std::fs::read(path) else {
+            continue;
+        };
+        let mut definitions = egui::FontDefinitions::default();
+        definitions.font_data.insert(
+            "system-cjk".into(),
+            egui::FontData::from_owned(bytes).into(),
+        );
+        for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+            if let Some(fonts) = definitions.families.get_mut(&family) {
+                fonts.push("system-cjk".into());
+            }
+        }
+        context.set_fonts(definitions);
+        break;
+    }
+}
+
+pub fn run(mut config: Config) -> Result<()> {
+    let language = config
+        .language
+        .as_deref()
+        .and_then(Language::from_code)
+        .unwrap_or_else(Language::system);
+    config.language = Some(language.code().into());
     let (events, receiver) = std::sync::mpsc::channel();
     let driver = Driver::new(config.clone(), events)?;
     let led_effect = driver.read_led_effect().ok();
@@ -27,10 +68,12 @@ pub fn run(config: Config) -> Result<()> {
     eframe::run_native(
         "HAGiBiS Knob Tuner",
         options,
-        Box::new(move |_| {
+        Box::new(move |creation| {
+            configure_fonts(&creation.egui_ctx);
             let effect_previews = EffectPreviews::new();
             Ok(Box::new(SettingsApp {
                 config,
+                language,
                 driver,
                 receiver,
                 running: false,
@@ -52,6 +95,7 @@ pub fn run(config: Config) -> Result<()> {
 
 struct SettingsApp {
     config: Config,
+    language: Language,
     driver: Driver,
     receiver: std::sync::mpsc::Receiver<RuntimeEvent>,
     running: bool,
@@ -68,16 +112,21 @@ struct SettingsApp {
 }
 
 impl SettingsApp {
+    fn t(&self, text: &'static str) -> &'static str {
+        tr(self.language, text)
+    }
+
     fn poll_events(&mut self) {
         while let Ok(event) = self.receiver.try_recv() {
             match event {
                 RuntimeEvent::Active(active) => {
                     self.running = active;
-                    self.push_log(if active {
-                        "Custom mode started"
+                    let message = if active {
+                        self.t("Custom mode started")
                     } else {
-                        "Custom mode stopped"
-                    });
+                        self.t("Custom mode stopped")
+                    };
+                    self.push_log(message);
                 }
                 RuntimeEvent::Action(action) => self.push_log(&action),
                 RuntimeEvent::Log(log) => self.push_log(&log),
@@ -88,7 +137,7 @@ impl SettingsApp {
                 RuntimeEvent::RestoreFailed(error) => {
                     self.running = false;
                     self.error = Some(error.clone());
-                    self.push_log("Firmware restoration failed");
+                    self.push_log(self.t("Firmware restoration failed"));
                 }
                 RuntimeEvent::Application(application) => self.active_application = application,
             }
@@ -110,7 +159,7 @@ impl SettingsApp {
         {
             Ok(()) => {
                 self.error = None;
-                self.push_log("Settings saved and applied");
+                self.push_log(self.t("Settings saved and applied"));
             }
             Err(error) => self.error = Some(format!("{error:#}")),
         }
@@ -140,7 +189,12 @@ impl SettingsApp {
                 self.led_effect_input = if effect <= 8 { effect } else { 0 };
                 self.error = None;
             }
-            Err(error) => self.error = Some(format!("cannot read LED effect: {error:#}")),
+            Err(error) => {
+                self.error = Some(
+                    self.t("cannot read LED effect: {}")
+                        .replace("{}", &error.to_string()),
+                );
+            }
         }
     }
 
@@ -151,20 +205,26 @@ impl SettingsApp {
                 self.led_effect_input = actual;
                 self.error = None;
                 let message = if actual == 0 {
-                    "LED turned off".to_owned()
+                    self.t("LED turned off").to_owned()
                 } else {
-                    format!("LED effect {actual} applied")
+                    self.t("LED effect {} applied")
+                        .replace("{}", &actual.to_string())
                 };
                 self.push_log(&message);
             }
-            Err(error) => self.error = Some(format!("cannot set LED effect: {error:#}")),
+            Err(error) => {
+                self.error = Some(
+                    self.t("cannot set LED effect: {}")
+                        .replace("{}", &error.to_string()),
+                );
+            }
         }
     }
 
     fn application_summary(&self, ui: &mut egui::Ui) {
         if let Some(application) = &self.active_application {
             ui.horizontal_wrapped(|ui| {
-                ui.label("Foreground application:");
+                ui.label(self.t("Foreground application:"));
                 ui.strong(&application.name);
                 if let Some(bundle_id) = &application.bundle_id {
                     ui.small(bundle_id);
@@ -173,13 +233,13 @@ impl SettingsApp {
                     .config
                     .profile_for(Some(application))
                     .map(|index| self.config.profiles[index].name.as_str())
-                    .unwrap_or("Global");
+                    .unwrap_or_else(|| self.t("Global"));
                 ui.label(format!("→ {profile}"));
             });
         } else if cfg!(target_os = "linux") {
-            ui.small("Foreground app unavailable. App profiles require X11/XWayland; native Wayland has no universal foreground-app API.");
+            ui.small(self.t("Foreground app unavailable. App profiles require X11/XWayland; native Wayland has no universal foreground-app API."));
         } else {
-            ui.small("Detecting the foreground application…");
+            ui.small(self.t("Detecting the foreground application…"));
         }
     }
 }
@@ -196,19 +256,34 @@ impl eframe::App for SettingsApp {
                 ui.heading("HAGiBiS Knob Tuner");
                 ui.separator();
                 let (label, color) = if self.running {
-                    ("CUSTOM MODE", egui::Color32::from_rgb(40, 180, 100))
+                    (self.t("CUSTOM MODE"), egui::Color32::from_rgb(40, 180, 100))
                 } else {
-                    ("PASS THROUGH", egui::Color32::GRAY)
+                    (self.t("PASS THROUGH"), egui::Color32::GRAY)
                 };
                 ui.colored_label(color, label);
                 if ui
-                    .button(if self.running { "Stop" } else { "Start" })
+                    .button(self.t(if self.running { "Stop" } else { "Start" }))
                     .clicked()
                 {
                     self.toggle_running();
                 }
-                if ui.button("Save & apply").clicked() {
+                if ui.button(self.t("Save & apply")).clicked() {
                     self.save();
+                }
+                let previous = self.language;
+                egui::ComboBox::from_id_salt("ui-language")
+                    .selected_text(self.language.native_name())
+                    .show_ui(ui, |ui| {
+                        for language in Language::ALL {
+                            ui.selectable_value(
+                                &mut self.language,
+                                language,
+                                language.native_name(),
+                            );
+                        }
+                    });
+                if self.language != previous {
+                    self.config.language = Some(self.language.code().into());
                 }
             });
         });
@@ -216,12 +291,12 @@ impl eframe::App for SettingsApp {
             if let Some(error) = &self.error {
                 ui.colored_label(egui::Color32::LIGHT_RED, error);
             }
-            ui.label("Recent actions");
+            ui.label(self.t("Recent actions"));
             for log in self.logs.iter().rev().take(5) {
                 ui.small(log);
             }
             if let Ok(path) = config_path() {
-                ui.small(format!("Settings: {}", path.display()));
+                ui.small(format!("{} {}", self.t("Settings:"), path.display()));
             }
         });
         egui::CentralPanel::default().show(ui, |ui| {
@@ -232,6 +307,7 @@ impl eframe::App for SettingsApp {
                     ui,
                     &mut self.config.profiles,
                     &mut self.selected_profile,
+                    self.language,
                 );
                 if let Some(index) = self.selected_profile {
                     let application = self.active_application.clone();
@@ -239,6 +315,7 @@ impl eframe::App for SettingsApp {
                         ui,
                         &mut self.config.profiles[index],
                         application.as_ref(),
+                        self.language,
                     );
                 }
                 ui.separator();
@@ -250,6 +327,7 @@ impl eframe::App for SettingsApp {
                         &mut self.selected_control,
                         &mut self.selected_rotation,
                         &mut self.applications,
+                        self.language,
                     );
                 } else {
                     bindings_editor(
@@ -259,36 +337,43 @@ impl eframe::App for SettingsApp {
                         &mut self.selected_control,
                         &mut self.selected_rotation,
                         &mut self.applications,
+                        self.language,
                     );
                 }
                 ui.separator();
-                ui.heading("LED effects");
+                ui.heading(self.t("LED effects"));
                 ui.horizontal_wrapped(|ui| {
-                    ui.label("Current:");
+                    ui.label(self.t("Current:"));
                     ui.strong(match self.led_effect {
-                        Some(effect) => effects::label(effect),
-                        None => "Not read".into(),
+                        Some(effect) => effects::label(self.language, effect),
+                        None => self.t("Not read").into(),
                     });
-                    if ui.button("Refresh").clicked() {
+                    if ui.button(self.t("Refresh")).clicked() {
                         self.refresh_led_effect();
                     }
-                    if ui.button("Turn off").clicked() {
+                    if ui.button(self.t("Turn off")).clicked() {
                         self.set_led_effect(0);
                     }
                 });
                 let previews = &self.effect_previews;
-                previews.selector(ui, &mut self.led_effect_input, self.led_effect);
+                previews.selector(
+                    ui,
+                    &mut self.led_effect_input,
+                    self.led_effect,
+                    self.language,
+                );
                 ui.horizontal_wrapped(|ui| {
                     ui.label(format!(
-                        "Selected: {}",
-                        effects::label(self.led_effect_input)
+                        "{} {}",
+                        self.t("Selected:"),
+                        effects::label(self.language, self.led_effect_input)
                     ));
-                    if ui.button("Apply selected effect").clicked() {
+                    if ui.button(self.t("Apply selected effect")).clicked() {
                         self.set_led_effect(self.led_effect_input);
                     }
                 });
-                ui.small("Live previews use the observed color order and timing. Choose one, then apply it. A green dot marks the effect read back from the device.");
-                ui.small("Hardware alternative: hold the bottom-left key for 3 seconds to toggle the light, or the bottom-right key for 3 seconds to select the next effect.");
+                ui.small(self.t("Live previews use the observed color order and timing. Choose one, then apply it. A green dot marks the effect read back from the device."));
+                ui.small(self.t("Hardware alternative: hold the bottom-left key for 3 seconds to toggle the light, or the bottom-right key for 3 seconds to select the next effect."));
             });
         });
         let context = ui.ctx().clone();
@@ -298,21 +383,23 @@ impl eframe::App for SettingsApp {
             &mut self.config.profiles,
             &mut self.selected_profile,
             application.as_ref(),
+            self.language,
         );
     }
 }
 
-fn selected_control_name(control: usize) -> &'static str {
-    match control {
+fn selected_control_name(language: Language, control: usize) -> &'static str {
+    let key = match control {
         0 => "Top-left key",
         1 => "Bottom-left key",
         2 => "Bottom-right key",
         3 => "Top-right key",
         _ => "Knob press",
-    }
+    };
+    tr(language, key)
 }
 
-fn device_control_selector(ui: &mut egui::Ui, selected: &mut usize) {
+fn device_control_selector(ui: &mut egui::Ui, selected: &mut usize, language: Language) {
     let (response, painter) = ui.allocate_painter(egui::Vec2::splat(236.0), egui::Sense::click());
     let rect = response.rect;
     let center = rect.center();
@@ -384,12 +471,12 @@ fn device_control_selector(ui: &mut egui::Ui, selected: &mut usize) {
     painter.text(
         center,
         egui::Align2::CENTER_CENTER,
-        "PRESS",
+        tr(language, "PRESS"),
         egui::FontId::proportional(13.0),
         egui::Color32::WHITE,
     );
     if let Some(control) = hovered {
-        response.on_hover_text(selected_control_name(control));
+        response.on_hover_text(selected_control_name(language, control));
     }
 }
 
@@ -415,17 +502,18 @@ fn bindings_editor(
     selected_control: &mut usize,
     selected_rotation: &mut RotationSelection,
     applications: &mut ApplicationManager,
+    language: Language,
 ) {
-    ui.heading("Keys and knob");
+    ui.heading(tr(language, "Keys and knob"));
     ui.horizontal(|ui| {
-        device_control_selector(ui, selected_control);
+        device_control_selector(ui, selected_control, language);
         ui.add_space(18.0);
         ui.vertical(|ui| {
             *selected_control = (*selected_control).min(4);
-            ui.label(format!(
-                "{} action",
-                selected_control_name(*selected_control)
-            ));
+            ui.label(
+                tr(language, "{} action")
+                    .replace("{}", selected_control_name(language, *selected_control)),
+            );
             let action = if *selected_control == 4 {
                 &mut bindings.knob_press
             } else {
@@ -436,15 +524,19 @@ fn bindings_editor(
                 action,
                 format!("{prefix}-control-{selected_control}"),
                 applications,
+                language,
             );
-            ui.small("Click a device key or the center knob to edit its action.");
+            ui.small(tr(
+                language,
+                "Click a device key or the center knob to edit its action.",
+            ));
         });
     });
     ui.separator();
-    ui.heading("Rotation");
-    rotation_selector(ui, selected_rotation);
+    ui.heading(tr(language, "Rotation"));
+    rotation_selector(ui, selected_rotation, language);
     ui.group(|ui| {
-        ui.label(selected_rotation_name(*selected_rotation));
+        ui.label(selected_rotation_name(language, *selected_rotation));
         match (selected_rotation.pressed, selected_rotation.direction) {
             (false, Direction::Clockwise) => {
                 action_editor(
@@ -452,6 +544,7 @@ fn bindings_editor(
                     &mut bindings.clockwise,
                     format!("{prefix}-clockwise"),
                     applications,
+                    language,
                 );
             }
             (false, Direction::CounterClockwise) => {
@@ -460,6 +553,7 @@ fn bindings_editor(
                     &mut bindings.counter_clockwise,
                     format!("{prefix}-counter-clockwise"),
                     applications,
+                    language,
                 );
             }
             (true, Direction::Clockwise) => pressed_action_editor(
@@ -468,6 +562,7 @@ fn bindings_editor(
                 &bindings.clockwise,
                 format!("{prefix}-pressed-clockwise"),
                 applications,
+                language,
             ),
             (true, Direction::CounterClockwise) => pressed_action_editor(
                 ui,
@@ -475,14 +570,15 @@ fn bindings_editor(
                 &bindings.counter_clockwise,
                 format!("{prefix}-pressed-counter-clockwise"),
                 applications,
+                language,
             ),
         }
     });
-    ui.small("Select an arrow to edit that gesture. Knob-held arrows can use the normal action or a separate override.");
-    ui.collapsing("Acceleration", |ui| {
+    ui.small(tr(language, "Select an arrow to edit that gesture. Knob-held arrows can use the normal action or a separate override."));
+    ui.collapsing(tr(language, "Acceleration"), |ui| {
         let acceleration = &mut bindings.acceleration;
         ui.horizontal(|ui| {
-            ui.label("Fast when interval is at most");
+            ui.label(tr(language, "Fast when interval is at most"));
             ui.add(
                 egui::DragValue::new(&mut acceleration.fast_max_interval_ms)
                     .range(1..=1999)
@@ -490,7 +586,7 @@ fn bindings_editor(
             );
         });
         ui.horizontal(|ui| {
-            ui.label("Medium when interval is at most");
+            ui.label(tr(language, "Medium when interval is at most"));
             ui.add(
                 egui::DragValue::new(&mut acceleration.medium_max_interval_ms)
                     .range(2..=2000)
@@ -498,19 +594,19 @@ fn bindings_editor(
             );
         });
         ui.horizontal(|ui| {
-            ui.label("Repeats: slow");
+            ui.label(tr(language, "Repeats: slow"));
             ui.add(egui::DragValue::new(&mut acceleration.slow_repeat).range(1..=64));
-            ui.label("medium");
+            ui.label(tr(language, "medium"));
             ui.add(egui::DragValue::new(&mut acceleration.medium_repeat).range(1..=64));
-            ui.label("fast");
+            ui.label(tr(language, "fast"));
             ui.add(egui::DragValue::new(&mut acceleration.fast_repeat).range(1..=64));
         });
-        ui.small("A speed-specific rule below can emit a different action instead of only changing repeats.");
+        ui.small(tr(language, "A speed-specific rule below can emit a different action instead of only changing repeats."));
     });
     ui.separator();
     ui.horizontal(|ui| {
-        ui.heading("Chord and speed rules");
-        if ui.button("Add rule").clicked() {
+        ui.heading(tr(language, "Chord and speed rules"));
+        if ui.button(tr(language, "Add rule")).clicked() {
             bindings.rotation_rules.push(RotationRule::default());
         }
     });
@@ -518,9 +614,9 @@ fn bindings_editor(
     for (index, rule) in bindings.rotation_rules.iter_mut().enumerate() {
         ui.group(|ui| {
             ui.horizontal(|ui| {
-                ui.label("Name");
+                ui.label(tr(language, "Name"));
                 ui.text_edit_singleline(&mut rule.name);
-                if ui.button("Remove").clicked() {
+                if ui.button(tr(language, "Remove")).clicked() {
                     remove = Some(index);
                 }
             });
@@ -529,15 +625,27 @@ fn bindings_editor(
                     ui,
                     &mut rule.direction,
                     format!("{prefix}-direction-{index}"),
+                    language,
                 );
-                speed_band_editor(ui, &mut rule.band, format!("{prefix}-band-{index}"));
+                speed_band_editor(
+                    ui,
+                    &mut rule.band,
+                    format!("{prefix}-band-{index}"),
+                    language,
+                );
             });
             ui.horizontal(|ui| {
-                ui.label("Held keys");
+                ui.label(tr(language, "Held keys"));
                 for key in 0..4 {
                     let mask = 1 << key;
                     let mut held = rule.held_keys & mask != 0;
-                    if ui.checkbox(&mut held, format!("Key {}", key + 1)).changed() {
+                    if ui
+                        .checkbox(
+                            &mut held,
+                            tr(language, "Key {}").replace("{}", &(key + 1).to_string()),
+                        )
+                        .changed()
+                    {
                         if held {
                             rule.held_keys |= mask;
                         } else {
@@ -545,17 +653,21 @@ fn bindings_editor(
                         }
                     }
                 }
-                ui.checkbox(&mut rule.knob_pressed, "Knob held");
+                ui.checkbox(&mut rule.knob_pressed, tr(language, "Knob held"));
             });
             action_editor(
                 ui,
                 &mut rule.action,
                 format!("{prefix}-rule-action-{index}"),
                 applications,
+                language,
             );
             let mut override_repeat = rule.repeat.is_some();
             ui.horizontal(|ui| {
-                ui.checkbox(&mut override_repeat, "Override acceleration repeat");
+                ui.checkbox(
+                    &mut override_repeat,
+                    tr(language, "Override acceleration repeat"),
+                );
                 if override_repeat {
                     let repeat = rule.repeat.get_or_insert(1);
                     ui.add(egui::DragValue::new(repeat).range(1..=64));
@@ -581,16 +693,17 @@ fn rotation_selection(index: usize) -> RotationSelection {
     }
 }
 
-fn selected_rotation_name(selection: RotationSelection) -> &'static str {
-    match (selection.pressed, selection.direction) {
+fn selected_rotation_name(language: Language, selection: RotationSelection) -> &'static str {
+    let key = match (selection.pressed, selection.direction) {
         (false, Direction::Clockwise) => "Turn clockwise",
         (false, Direction::CounterClockwise) => "Turn counterclockwise",
         (true, Direction::Clockwise) => "Hold knob + turn clockwise",
         (true, Direction::CounterClockwise) => "Hold knob + turn counterclockwise",
-    }
+    };
+    tr(language, key)
 }
 
-fn rotation_selector(ui: &mut egui::Ui, selected: &mut RotationSelection) {
+fn rotation_selector(ui: &mut egui::Ui, selected: &mut RotationSelection, language: Language) {
     const TILE_WIDTH: f32 = 90.0;
     let (response, painter) = ui.allocate_painter(
         egui::Vec2::new(TILE_WIDTH * 4.0, 136.0),
@@ -653,27 +766,33 @@ fn rotation_selector(ui: &mut egui::Ui, selected: &mut RotationSelection) {
         painter.text(
             egui::pos2(tile.center().x, tile.top() + 101.0),
             egui::Align2::CENTER_CENTER,
-            match selection.direction {
-                Direction::Clockwise => "Clockwise",
-                Direction::CounterClockwise => "Counterclockwise",
-            },
-            egui::FontId::proportional(11.0),
+            tr(
+                language,
+                match selection.direction {
+                    Direction::Clockwise => "Clockwise",
+                    Direction::CounterClockwise => "Counterclockwise",
+                },
+            ),
+            egui::FontId::proportional(10.0),
             foreground,
         );
         painter.text(
             egui::pos2(tile.center().x, tile.top() + 120.0),
             egui::Align2::CENTER_CENTER,
-            if selection.pressed {
-                "Hold + turn"
-            } else {
-                "Turn"
-            },
-            egui::FontId::proportional(11.0),
+            tr(
+                language,
+                if selection.pressed {
+                    "Hold + turn"
+                } else {
+                    "Turn"
+                },
+            ),
+            egui::FontId::proportional(10.0),
             foreground,
         );
     }
     if let Some(index) = hovered {
-        response.on_hover_text(selected_rotation_name(rotation_selection(index)));
+        response.on_hover_text(selected_rotation_name(language, rotation_selection(index)));
     }
 }
 
@@ -750,22 +869,29 @@ fn pressed_action_editor(
     normal: &Action,
     id: String,
     applications: &mut ApplicationManager,
+    language: Language,
 ) {
     let mut customized = action.is_some();
     ui.horizontal_wrapped(|ui| {
         if ui
-            .checkbox(&mut customized, "Use a separate pressed action")
+            .checkbox(
+                &mut customized,
+                tr(language, "Use a separate pressed action"),
+            )
             .changed()
         {
             *action = customized.then(|| normal.clone());
         }
         if !customized {
-            ui.label(format!("Using normal rotation: {}", normal.label()));
+            ui.label(
+                tr(language, "Using normal rotation: {}")
+                    .replace("{}", &action_label(language, normal)),
+            );
         }
     });
     if let Some(action) = action {
-        action_editor(ui, action, id, applications);
-        ui.small("Choose Disabled to suppress this pressed gesture, or enable an advanced rule below for chords and speed-specific actions.");
+        action_editor(ui, action, id, applications, language);
+        ui.small(tr(language, "Choose Disabled to suppress this pressed gesture, or enable an advanced rule below for chords and speed-specific actions."));
     }
 }
 
@@ -774,8 +900,10 @@ fn action_editor(
     action: &mut Action,
     id: impl Into<String>,
     applications: &mut ApplicationManager,
+    language: Language,
 ) {
     let id = id.into();
+    let t = |text| tr(language, text);
     if let Some(target) = applications.take_launch_selection(&id)
         && let Action::LaunchApplication { target: current } = action
     {
@@ -783,40 +911,40 @@ fn action_editor(
     }
     ui.horizontal_wrapped(|ui| {
         egui::ComboBox::from_id_salt(&id)
-            .selected_text(action.label())
+            .selected_text(action_label(language, action))
             .show_ui(ui, |ui| {
                 let mut option = |ui: &mut egui::Ui, label: &str, value: Action| {
                     if ui.selectable_label(false, label).clicked() {
                         *action = value;
                     }
                 };
-                ui.strong("Keyboard");
-                option(ui, "Disabled", Action::None);
-                option(ui, "Keystroke / key combination", Action::keystroke("A"));
+                ui.strong(t("Keyboard"));
+                option(ui, t("Disabled"), Action::None);
+                option(ui, t("Keystroke / key combination"), Action::keystroke("A"));
                 ui.separator();
-                ui.strong("Display and media");
-                option(ui, "Brightness up", Action::BrightnessUp);
-                option(ui, "Brightness down", Action::BrightnessDown);
-                option(ui, "Volume up", Action::VolumeUp);
-                option(ui, "Volume down", Action::VolumeDown);
-                option(ui, "Mute", Action::Mute);
-                option(ui, "Play/pause", Action::PlayPause);
+                ui.strong(t("Display and media"));
+                option(ui, t("Brightness up"), Action::BrightnessUp);
+                option(ui, t("Brightness down"), Action::BrightnessDown);
+                option(ui, t("Volume up"), Action::VolumeUp);
+                option(ui, t("Volume down"), Action::VolumeDown);
+                option(ui, t("Mute"), Action::Mute);
+                option(ui, t("Play/pause"), Action::PlayPause);
                 option(
                     ui,
-                    if cfg!(target_os = "macos") {
+                    t(if cfg!(target_os = "macos") {
                         "Media stop (Windows/Linux)"
                     } else {
                         "Media stop"
-                    },
+                    }),
                     Action::MediaStop,
                 );
-                option(ui, "Next track", Action::NextTrack);
-                option(ui, "Previous track", Action::PreviousTrack);
+                option(ui, t("Next track"), Action::NextTrack);
+                option(ui, t("Previous track"), Action::PreviousTrack);
                 ui.separator();
-                ui.strong("Mouse");
+                ui.strong(t("Mouse"));
                 option(
                     ui,
-                    "Mouse click",
+                    t("Mouse click"),
                     Action::MouseClick {
                         button: MouseButton::Left,
                         clicks: 1,
@@ -824,24 +952,24 @@ fn action_editor(
                 );
                 option(
                     ui,
-                    "Mouse wheel / scrolling",
+                    t("Mouse wheel / scrolling"),
                     Action::Scroll {
                         horizontal: 0,
                         vertical: 1,
                     },
                 );
                 ui.separator();
-                ui.strong("Applications and links");
+                ui.strong(t("Applications and links"));
                 option(
                     ui,
-                    "Launch application",
+                    t("Launch application"),
                     Action::LaunchApplication {
                         target: String::new(),
                     },
                 );
                 option(
                     ui,
-                    "Open URL",
+                    t("Open URL"),
                     Action::OpenUrl {
                         url: "https://".into(),
                     },
@@ -849,7 +977,7 @@ fn action_editor(
                 ui.separator();
                 option(
                     ui,
-                    "tmux command",
+                    t("tmux command"),
                     Action::Tmux {
                         operation: TmuxOperation::NextWindow,
                         fallback: None,
@@ -867,7 +995,7 @@ fn action_editor(
                 ui.add(
                     egui::TextEdit::singleline(key)
                         .desired_width(65.0)
-                        .hint_text("Key"),
+                        .hint_text(t("Key")),
                 );
                 ui.checkbox(control, "Ctrl");
                 ui.checkbox(shift, "Shift");
@@ -883,13 +1011,13 @@ fn action_editor(
             }
             Action::MouseClick { button, clicks } => {
                 egui::ComboBox::from_id_salt(format!("{id}-mouse-button"))
-                    .selected_text(match button {
+                    .selected_text(t(match button {
                         MouseButton::Left => "Left",
                         MouseButton::Right => "Right",
                         MouseButton::Middle => "Middle",
                         MouseButton::Back => "Back",
                         MouseButton::Forward => "Forward",
-                    })
+                    }))
                     .show_ui(ui, |ui| {
                         for (label, value) in [
                             ("Left", MouseButton::Left),
@@ -898,18 +1026,22 @@ fn action_editor(
                             ("Back", MouseButton::Back),
                             ("Forward", MouseButton::Forward),
                         ] {
-                            ui.selectable_value(button, value, label);
+                            ui.selectable_value(button, value, t(label));
                         }
                     });
-                ui.add(egui::DragValue::new(clicks).range(1..=3).suffix(" clicks"));
+                ui.add(
+                    egui::DragValue::new(clicks)
+                        .range(1..=3)
+                        .suffix(t(" clicks")),
+                );
             }
             Action::LaunchApplication { target } => {
                 ui.add(
                     egui::TextEdit::singleline(target)
                         .desired_width(190.0)
-                        .hint_text("App, bundle ID, or path"),
+                        .hint_text(t("App, bundle ID, or path")),
                 );
-                if ui.button("Choose application").clicked() {
+                if ui.button(t("Choose application")).clicked() {
                     applications.open_launch_picker(id.clone());
                 }
             }
@@ -924,9 +1056,9 @@ fn action_editor(
                 horizontal,
                 vertical,
             } => {
-                ui.label("Horizontal");
+                ui.label(t("Horizontal"));
                 ui.add(egui::DragValue::new(horizontal).range(-120..=120));
-                ui.label("Vertical");
+                ui.label(t("Vertical"));
                 ui.add(egui::DragValue::new(vertical).range(-120..=120));
             }
             Action::Tmux {
@@ -934,7 +1066,7 @@ fn action_editor(
                 fallback,
             } => {
                 egui::ComboBox::from_id_salt(format!("{id}-operation"))
-                    .selected_text(match operation {
+                    .selected_text(t(match operation {
                         TmuxOperation::SelectPane { direction } => match direction {
                             TmuxDirection::Left => "Select left pane",
                             TmuxDirection::Down => "Select pane below",
@@ -944,7 +1076,7 @@ fn action_editor(
                         TmuxOperation::NextWindow => "Next window",
                         TmuxOperation::PreviousWindow => "Previous window",
                         TmuxOperation::LastWindow => "Last active window",
-                    })
+                    }))
                     .show_ui(ui, |ui| {
                         for (label, value) in [
                             (
@@ -975,12 +1107,12 @@ fn action_editor(
                             ("Previous window", TmuxOperation::PreviousWindow),
                             ("Last active window", TmuxOperation::LastWindow),
                         ] {
-                            ui.selectable_value(operation, value, label);
+                            ui.selectable_value(operation, value, t(label));
                         }
                     });
                 let mut has_fallback = fallback.is_some();
                 if ui
-                    .checkbox(&mut has_fallback, "Fallback without tmux")
+                    .checkbox(&mut has_fallback, t("Fallback without tmux"))
                     .changed()
                 {
                     *fallback = has_fallback.then(|| Box::new(Action::None));
@@ -991,6 +1123,7 @@ fn action_editor(
                         fallback.as_mut(),
                         format!("{id}-fallback"),
                         applications,
+                        language,
                     );
                 }
             }
@@ -999,36 +1132,51 @@ fn action_editor(
     });
 }
 
-fn direction_editor(ui: &mut egui::Ui, direction: &mut Option<Direction>, id: String) {
+fn direction_editor(
+    ui: &mut egui::Ui,
+    direction: &mut Option<Direction>,
+    id: String,
+    language: Language,
+) {
     egui::ComboBox::from_id_salt(id)
-        .selected_text(match direction {
-            None => "Both directions",
-            Some(Direction::Clockwise) => "Clockwise",
-            Some(Direction::CounterClockwise) => "Counterclockwise",
-        })
+        .selected_text(tr(
+            language,
+            match direction {
+                None => "Both directions",
+                Some(Direction::Clockwise) => "Clockwise",
+                Some(Direction::CounterClockwise) => "Counterclockwise",
+            },
+        ))
         .show_ui(ui, |ui| {
-            ui.selectable_value(direction, None, "Both directions");
-            ui.selectable_value(direction, Some(Direction::Clockwise), "Clockwise");
+            ui.selectable_value(direction, None, tr(language, "Both directions"));
+            ui.selectable_value(
+                direction,
+                Some(Direction::Clockwise),
+                tr(language, "Clockwise"),
+            );
             ui.selectable_value(
                 direction,
                 Some(Direction::CounterClockwise),
-                "Counterclockwise",
+                tr(language, "Counterclockwise"),
             );
         });
 }
 
-fn speed_band_editor(ui: &mut egui::Ui, band: &mut SpeedBand, id: String) {
+fn speed_band_editor(ui: &mut egui::Ui, band: &mut SpeedBand, id: String, language: Language) {
     egui::ComboBox::from_id_salt(id)
-        .selected_text(match band {
-            SpeedBand::Any => "Any speed",
-            SpeedBand::Slow => "Slow",
-            SpeedBand::Medium => "Medium",
-            SpeedBand::Fast => "Fast",
-        })
+        .selected_text(tr(
+            language,
+            match band {
+                SpeedBand::Any => "Any speed",
+                SpeedBand::Slow => "Slow",
+                SpeedBand::Medium => "Medium",
+                SpeedBand::Fast => "Fast",
+            },
+        ))
         .show_ui(ui, |ui| {
-            ui.selectable_value(band, SpeedBand::Any, "Any speed");
-            ui.selectable_value(band, SpeedBand::Slow, "Slow");
-            ui.selectable_value(band, SpeedBand::Medium, "Medium");
-            ui.selectable_value(band, SpeedBand::Fast, "Fast");
+            ui.selectable_value(band, SpeedBand::Any, tr(language, "Any speed"));
+            ui.selectable_value(band, SpeedBand::Slow, tr(language, "Slow"));
+            ui.selectable_value(band, SpeedBand::Medium, tr(language, "Medium"));
+            ui.selectable_value(band, SpeedBand::Fast, tr(language, "Fast"));
         });
 }

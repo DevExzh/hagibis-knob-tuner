@@ -1,3 +1,4 @@
+use crate::i18n::{Language, tr};
 use eframe::egui;
 use std::f32::consts::TAU;
 use std::time::Duration;
@@ -9,14 +10,20 @@ impl EffectPreviews {
         Self
     }
 
-    pub fn selector(&self, ui: &mut egui::Ui, selected: &mut u8, current: Option<u8>) {
+    pub fn selector(
+        &self,
+        ui: &mut egui::Ui,
+        selected: &mut u8,
+        current: Option<u8>,
+        language: Language,
+    ) {
         let time = ui.input(|input| input.time) as f32;
         ui.ctx().request_repaint_after(Duration::from_millis(33));
         egui::Grid::new("led-effect-grid")
             .spacing(egui::Vec2::splat(8.0))
             .show(ui, |ui| {
                 for effect in 0..=8 {
-                    self.card(ui, effect, selected, current, time);
+                    self.card(ui, effect, selected, current, time, language);
                     if effect == 4 || effect == 8 {
                         ui.end_row();
                     }
@@ -31,6 +38,7 @@ impl EffectPreviews {
         selected: &mut u8,
         current: Option<u8>,
         time: f32,
+        language: Language,
     ) {
         let (response, painter) =
             ui.allocate_painter(egui::vec2(120.0, 148.0), egui::Sense::click());
@@ -76,7 +84,7 @@ impl EffectPreviews {
                 egui::Color32::from_rgb(60, 210, 120),
             );
         }
-        let (first, second) = card_label(effect);
+        let (first, second) = card_label(language, effect);
         let foreground = if is_selected {
             egui::Color32::WHITE
         } else {
@@ -96,7 +104,7 @@ impl EffectPreviews {
             egui::FontId::proportional(11.0),
             foreground,
         );
-        response.on_hover_text(label(effect));
+        response.on_hover_text(label(language, effect));
     }
 }
 
@@ -234,8 +242,8 @@ fn dim(color: egui::Color32, brightness: f32) -> egui::Color32 {
     egui::Color32::from_rgb(channel(red), channel(green), channel(blue))
 }
 
-fn card_label(effect: u8) -> (&'static str, &'static str) {
-    match effect {
+fn card_label(language: Language, effect: u8) -> (&'static str, &'static str) {
+    let (first, second) = match effect {
         0 => ("Light", "Off"),
         1 => ("Color steps", "3s / color"),
         2 => ("Smooth cycle", "1s transition"),
@@ -246,12 +254,13 @@ fn card_label(effect: u8) -> (&'static str, &'static str) {
         7 => ("Breathing cycle", "0.5s fades"),
         8 => ("Slow breathing", "6s / color"),
         _ => unreachable!(),
-    }
+    };
+    (tr(language, first), tr(language, second))
 }
 
-pub fn label(effect: u8) -> String {
+pub fn label(language: Language, effect: u8) -> String {
     let name = match effect {
-        0 => return "Off".into(),
+        0 => return tr(language, "Off").into(),
         1 => "Color steps (3s per color)",
         2 => "Smooth color cycle (1s transitions)",
         3 => "Slow smooth color cycle (3s transitions)",
@@ -260,7 +269,7 @@ pub fn label(effect: u8) -> String {
         6 => "Blinking color cycle (0.5s on / 0.5s off)",
         7 => "Breathing color cycle (0.5s fades)",
         8 => "Slow breathing color cycle (6s per color)",
-        _ => return format!("Off (mode {effect})"),
+        _ => return tr(language, "Off (mode {})").replace("{}", &effect.to_string()),
     };
-    format!("{effect} · {name}")
+    format!("{effect} · {}", tr(language, name))
 }

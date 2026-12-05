@@ -235,7 +235,10 @@ fn self_check() -> Result<()> {
     );
     println!("protocol: LED effect read/write frames match the verified layout");
 
-    let mut config = Config::default();
+    let mut config = Config {
+        language: Some("zh-Hans".into()),
+        ..Config::default()
+    };
     config.bindings.rotation_rules.push(RotationRule {
         name: "key 1 fast clockwise".into(),
         direction: Some(Direction::Clockwise),
@@ -368,6 +371,7 @@ fn self_check() -> Result<()> {
     let serialized = toml::to_string_pretty(&config)?;
     let restored: Config = toml::from_str(&serialized)?;
     restored.validate()?;
+    anyhow::ensure!(restored.language.as_deref() == Some("zh-Hans"));
     let terminal = ActiveApplication {
         process_id: 123,
         name: "iTerm2".into(),
@@ -396,7 +400,9 @@ fn self_check() -> Result<()> {
         bundle_id: Some("com.apple.TextEdit".into()),
     };
     anyhow::ensure!(restored.mapping(Some(&other)).profile_id.is_none());
-    println!("profiles: TOML round-trip, generic terminal routing, and global fallback match");
+    println!(
+        "profiles and language: TOML round-trip, generic terminal routing, and global fallback match"
+    );
     Ok(())
 }
 
