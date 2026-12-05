@@ -1,0 +1,274 @@
+use anyhow::Result;
+use clap::{Parser, Subcommand};
+use hagibis::config::{Config, config_path};
+use hagibis::device::{Controller, HidApi, PRODUCT_ID, VENDOR_ID, matching_devices};
+use hagibis::protocol::{Report, ZONE_COUNT};
+use hagibis::runtime::{Driver, RuntimeEvent};
+use std::io::Write;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+#[derive(Parser)]
+#[command(version, about)]
+struct Cli {
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    List,
+    Probe,
+    Query {
+        command: u8,
+        #[arg(long, default_value_t = 6)]
+        kind: u8,
+    },
+    Run {
+        #[arg(long)]
+        config: Option<std::path::PathBuf>,
+    },
+    CheckConfig,
+    SelfCheck,
+    Monitor,
+    MonitorInput {
+        seconds: u64,
+    },
+    SetKey {
+        zone: u8,
+        function: u32,
+    },
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+    let Some(command) = cli.command else {
+        return hagibis::ui::run(Config::load()?);
+    };
+    if matches!(command, Command::CheckConfig) {
+        let config = Config::load()?;
+        config.validate()?;
+        println!("Valid settings: {}", config_path()?.display());
+        return Ok(());
+    }
+    if matches!(command, Command::Run { .. }) {
+        let Command::Run { config } = command else {
+            unreachable!()
+        };
+        let config = match config {
+            Some(path) => Config::load_from(&path)?,
+            None => Config::load()?,
+        };
+        return run_driver(config);
+    }
+    let api = HidApi::new()?;
+    match command {
+        Command::List => {
+            for info in matching_devices(&api) {
+                println!(
+                    "{:04x}:{:04x} interface={} usage={:04x}:{:04x} path={}",
+                    info.vendor_id(),
+                    info.product_id(),
+                    info.interface_number(),
+                    info.usage_page(),
+                    info.usage(),
+                    info.path().to_string_lossy()
+                );
+            }
+        }
+        Command::Probe => {
+            let controller = Controller::open(&api)?;
+            let version = controller.query(Report::version())?;
+            println!("version={} raw={version}", version.version_string());
+            let profile = controller.query(Report::profile())?;
+            println!("profile={} raw={profile}", profile.profile_index());
+            for zone in 0..ZONE_COUNT {
+                let key = controller.query(Report::key(zone)?)?;
+                println!(
+                    "zone={zone} function=0x{:08x} raw={key}",
+                    key.key_function()
+                );
+            }
+        }
+        Command::Query { command, kind } => {
+            let controller = Controller::open(&api)?;
+            let mut bytes = [0_u8; 64];
+            bytes[..4].copy_from_slice(&[1, kind, command, 1]);
+            println!("{}", controller.query(Report::new(bytes))?);
+        }
+        Command::Monitor => {
+            let controller = Controller::open(&api)?;
+            print_line("Monitoring UC1104 vendor reports; press Ctrl-C to stop.")?;
+            loop {
+                if let Some(report) = controller.read(250)? {
+                    print_line(&report.to_string())?;
+                }
+            }
+        }
+        Command::MonitorInput { seconds } => monitor_input(&api, seconds)?,
+        Command::SetKey { zone, function } => {
+            let controller = Controller::open(&api)?;
+            let response = controller.query(Report::set_key(zone, function)?)?;
+            println!("zone={zone} response={response}");
+        }
+        Command::SelfCheck => self_check()?,
+        Command::Run { .. } | Command::CheckConfig => unreachable!(),
+    }
+    Ok(())
+}
+
+fn run_driver(config: Config) -> Result<()> {
+    let (events, receiver) = std::sync::mpsc::channel();
+    let driver = Driver::new(config.clone(), events)?;
+    let running = Arc::new(AtomicBool::new(true));
+    ctrlc::set_handler({
+        let running = running.clone();
+        move || running.store(false, Ordering::Release)
+    })?;
+    driver.start(config)?;
+    print_line("Custom mode running; press Ctrl-C to restore firmware assignments and stop.")?;
+    while running.load(Ordering::Acquire) {
+        match receiver.recv_timeout(Duration::from_millis(250)) {
+            Ok(RuntimeEvent::Active(active)) => {
+                print_line(&format!("custom mode: {active}"))?;
+                if !active {
+                    break;
+                }
+            }
+            Ok(RuntimeEvent::Action(action)) => print_line(&action)?,
+            Ok(RuntimeEvent::Log(log)) => print_line(&log)?,
+            Ok(RuntimeEvent::Error(error)) => eprintln!("{error}"),
+            Ok(RuntimeEvent::RestoreFailed(error)) => {
+                eprintln!("{error}");
+                break;
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    driver.stop()?;
+    Ok(())
+}
+
+fn print_line(line: &str) -> Result<()> {
+    let mut output = std::io::stdout().lock();
+    writeln!(output, "{line}")?;
+    output.flush()?;
+    Ok(())
+}
+
+fn self_check() -> Result<()> {
+    use hagibis::config::{Action, Direction, RotationRule, SpeedBand};
+    use hagibis::mapping::{Control, InputEvent, Mapper};
+
+    let mut plaintext = [0_u8; 64];
+    plaintext[..4].copy_from_slice(&[1, 4, 0x0b, 1]);
+    let report = Report::new(plaintext);
+    let ciphertext = "4a c5 c6 12 01 88 4a 2d 38 90 c4 99 a3 60 aa ad 38 90 c4 99 a3 60 aa ad 38 90 c4 99 a3 60 aa ad 38 90 c4 99 a3 60 aa ad 38 90 c4 99 a3 60 aa ad 38 90 c4 99 a3 60 aa ad 38 90 c4 99 a3 60 aa ad";
+    let ciphertext: Vec<u8> = ciphertext
+        .split_whitespace()
+        .map(|byte| u8::from_str_radix(byte, 16))
+        .collect::<std::result::Result<_, _>>()?;
+    anyhow::ensure!(report.encode().as_slice() == ciphertext.as_slice());
+    anyhow::ensure!(Report::decode(&ciphertext)?.as_bytes() == report.as_bytes());
+    println!("protocol: captured encryption and decode vectors match");
+
+    let mut config = Config::default();
+    config.rotation_rules.push(RotationRule {
+        name: "key 1 fast clockwise".into(),
+        direction: Some(Direction::Clockwise),
+        held_keys: 1,
+        knob_pressed: false,
+        band: SpeedBand::Fast,
+        action: Action::Mute,
+        repeat: Some(3),
+    });
+    config.validate()?;
+    let mut mapper = Mapper::default();
+    let now = Instant::now();
+    anyhow::ensure!(
+        mapper
+            .handle(InputEvent::Press(Control::Key(0)), &config)
+            .is_none()
+    );
+    let slow = mapper
+        .handle(
+            InputEvent::Rotate {
+                direction: Direction::Clockwise,
+                pressed_zone: false,
+                at: now,
+            },
+            &config,
+        )
+        .expect("base rotation action");
+    anyhow::ensure!(matches!(slow.action, Action::VolumeUp) && slow.repetitions == 1);
+    let fast = mapper
+        .handle(
+            InputEvent::Rotate {
+                direction: Direction::Clockwise,
+                pressed_zone: false,
+                at: now + Duration::from_millis(40),
+            },
+            &config,
+        )
+        .expect("chord rotation action");
+    anyhow::ensure!(matches!(fast.action, Action::Mute) && fast.repetitions == 3);
+    mapper.handle(InputEvent::Release(Control::Key(0)), &config);
+    let accelerated = mapper
+        .handle(
+            InputEvent::Rotate {
+                direction: Direction::Clockwise,
+                pressed_zone: false,
+                at: now + Duration::from_millis(80),
+            },
+            &config,
+        )
+        .expect("accelerated base action");
+    anyhow::ensure!(matches!(accelerated.action, Action::VolumeUp) && accelerated.repetitions == 5);
+    println!("mapping: held-key chord and slow/fast behavior match");
+    Ok(())
+}
+
+fn monitor_input(api: &HidApi, seconds: u64) -> Result<()> {
+    let wanted = [(1, 2, "mouse"), (1, 6, "keyboard"), (12, 1, "consumer")];
+    let mut devices = Vec::new();
+    for (usage_page, usage, label) in wanted {
+        if let Some(info) = api.device_list().find(|info| {
+            info.vendor_id() == VENDOR_ID
+                && info.product_id() == PRODUCT_ID
+                && info.usage_page() == usage_page
+                && info.usage() == usage
+        }) {
+            match info.open_device(api) {
+                Ok(device) => devices.push((label, device)),
+                Err(error) => eprintln!("cannot open {label}: {error}"),
+            }
+        }
+    }
+    let deadline = Instant::now() + Duration::from_secs(seconds);
+    std::thread::scope(|scope| {
+        for (label, device) in devices {
+            scope.spawn(move || {
+                let mut buffer = [0_u8; 64];
+                while Instant::now() < deadline {
+                    match device.read_timeout(&mut buffer, 100) {
+                        Ok(count) if count > 0 => {
+                            let bytes: Vec<String> = buffer[..count]
+                                .iter()
+                                .map(|byte| format!("{byte:02x}"))
+                                .collect();
+                            println!("{label}: {}", bytes.join(" "));
+                        }
+                        Ok(_) => {}
+                        Err(error) => {
+                            eprintln!("{label}: {error}");
+                            break;
+                        }
+                    }
+                }
+            });
+        }
+    });
+    Ok(())
+}

@@ -1,0 +1,278 @@
+use crate::config::{Config, Direction};
+use crate::mapping::{Control, InputEvent, Mapper};
+use crate::output;
+use crate::runtime::{RuntimeEvent, Shared};
+use anyhow::{Context, Result, bail};
+use enigo::{Enigo, Settings};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
+
+pub const BACKEND_STARTING: u8 = 0;
+pub const BACKEND_READY: u8 = 1;
+pub const BACKEND_FAILED: u8 = 2;
+
+pub struct InputShared {
+    pub active: AtomicBool,
+    pub engaged: AtomicBool,
+    pub reset: AtomicBool,
+    pub capture_ready: AtomicBool,
+    pub backend: AtomicU8,
+    pub config: RwLock<Config>,
+    pub mapper: std::sync::Mutex<Mapper>,
+}
+
+impl InputShared {
+    pub fn new(config: Config) -> Self {
+        Self {
+            active: AtomicBool::new(false),
+            engaged: AtomicBool::new(false),
+            reset: AtomicBool::new(true),
+            capture_ready: AtomicBool::new(false),
+            backend: AtomicU8::new(BACKEND_STARTING),
+            config: RwLock::new(config),
+            mapper: std::sync::Mutex::new(Mapper::default()),
+        }
+    }
+}
+
+pub fn spawn(shared: Arc<Shared>) -> Result<()> {
+    let thread_shared = shared.clone();
+    std::thread::Builder::new()
+        .name("hagibis-input".into())
+        .spawn(move || {
+            let dispatcher = match Dispatcher::new(thread_shared.clone()) {
+                Ok(dispatcher) => dispatcher,
+                Err(error) => {
+                    thread_shared
+                        .backend_failed(format!("cannot initialize input output: {error:#}"));
+                    return;
+                }
+            };
+            #[cfg(not(target_os = "linux"))]
+            run_hook(dispatcher);
+            #[cfg(target_os = "linux")]
+            run_evdev(dispatcher);
+        })
+        .context("cannot start input backend")?;
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while shared.input.backend.load(Ordering::Acquire) == BACKEND_STARTING {
+        if Instant::now() >= deadline {
+            shared.backend_failed("input backend initialization timed out".into());
+            bail!("input backend initialization timed out");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    if shared.input.backend.load(Ordering::Acquire) == BACKEND_FAILED {
+        bail!(shared.backend_error());
+    }
+    Ok(())
+}
+
+struct Dispatcher {
+    shared: Arc<Shared>,
+    enigo: Enigo,
+}
+
+impl Dispatcher {
+    fn new(shared: Arc<Shared>) -> Result<Self> {
+        let enigo = Enigo::new(&Settings::default()).context("cannot create OS input emitter")?;
+        Ok(Self { shared, enigo })
+    }
+
+    fn reset_mapper(&self) {
+        self.shared
+            .input
+            .mapper
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .reset();
+    }
+
+    fn zone(&mut self, zone: usize, pressed: bool) {
+        if zone > 8 {
+            return;
+        }
+        if self.shared.input.reset.swap(false, Ordering::AcqRel) {
+            self.reset_mapper();
+        }
+        if !self.shared.input.active.load(Ordering::Acquire) {
+            self.reset_mapper();
+            return;
+        }
+        self.shared.send(RuntimeEvent::Log(format!(
+            "zone {zone} {}",
+            if pressed { "pressed" } else { "released" }
+        )));
+        let event = match (zone, pressed) {
+            (0, _) => InputEvent::Press(Control::Knob),
+            (1..=4, _) => InputEvent::Press(Control::Key(zone - 1)),
+            (5, true) => InputEvent::Rotate {
+                direction: Direction::CounterClockwise,
+                pressed_zone: false,
+                at: Instant::now(),
+            },
+            (6, true) => InputEvent::Rotate {
+                direction: Direction::Clockwise,
+                pressed_zone: false,
+                at: Instant::now(),
+            },
+            (7, true) => InputEvent::Rotate {
+                direction: Direction::CounterClockwise,
+                pressed_zone: true,
+                at: Instant::now(),
+            },
+            (8, true) => InputEvent::Rotate {
+                direction: Direction::Clockwise,
+                pressed_zone: true,
+                at: Instant::now(),
+            },
+            _ => return,
+        };
+        let event = if pressed {
+            event
+        } else if zone <= 4 {
+            match event {
+                InputEvent::Press(Control::Knob) => InputEvent::Release(Control::Knob),
+                InputEvent::Press(Control::Key(index)) => InputEvent::Release(Control::Key(index)),
+                _ => return,
+            }
+        } else {
+            return;
+        };
+        let mut mapper = self
+            .shared
+            .input
+            .mapper
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let effect = self
+            .shared
+            .input
+            .config
+            .read()
+            .map(|config| mapper.handle(event, &config))
+            .unwrap_or(None);
+        drop(mapper);
+        let Some(effect) = effect else {
+            return;
+        };
+        self.shared.send(RuntimeEvent::Action(format!(
+            "{} ×{}: {}",
+            effect.reason,
+            effect.repetitions,
+            effect.action.label()
+        )));
+        if let Err(error) = output::execute(&mut self.enigo, &effect) {
+            self.shared
+                .send(RuntimeEvent::Error(format!("output failed: {error:#}")));
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod macos;
+
+#[cfg(target_os = "macos")]
+fn run_hook(dispatcher: Dispatcher) {
+    macos::run(dispatcher);
+}
+
+#[cfg(target_os = "windows")]
+mod windows;
+
+#[cfg(target_os = "windows")]
+fn run_hook(dispatcher: Dispatcher) {
+    windows::run(dispatcher);
+}
+
+#[cfg(target_os = "linux")]
+fn run_evdev(mut dispatcher: Dispatcher) {
+    let mut device = match open_uc1104_keyboard() {
+        Ok(device) => device,
+        Err(error) => {
+            dispatcher
+                .shared
+                .backend_failed(format!("cannot access the UC1104 evdev keyboard: {error}"));
+            return;
+        }
+    };
+    dispatcher.shared.backend_ready();
+    let mut grabbed = false;
+    loop {
+        if !dispatcher.shared.input.engaged.load(Ordering::Acquire) {
+            if grabbed {
+                let _ = device.ungrab();
+                grabbed = false;
+            }
+            dispatcher
+                .shared
+                .input
+                .capture_ready
+                .store(false, Ordering::Release);
+            std::thread::sleep(Duration::from_millis(50));
+            continue;
+        }
+        if !grabbed {
+            if let Err(error) = device.grab() {
+                dispatcher
+                    .shared
+                    .backend_failed(format!("cannot grab the UC1104 evdev keyboard: {error}"));
+                return;
+            }
+            grabbed = true;
+            dispatcher
+                .shared
+                .input
+                .capture_ready
+                .store(true, Ordering::Release);
+        }
+        let mut disconnected = None;
+        match device.fetch_events() {
+            Ok(events) => {
+                for event in events {
+                    if event.event_type() == evdev::EventType::KEY
+                        && (183..=191).contains(&event.code())
+                        && event.value() != 2
+                    {
+                        dispatcher.zone((event.code() - 183) as usize, event.value() == 1);
+                    }
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(error) => disconnected = Some(error),
+        }
+        if let Some(error) = disconnected {
+            let _ = device.ungrab();
+            dispatcher
+                .shared
+                .backend_failed(format!("UC1104 evdev keyboard disconnected: {error}"));
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn open_uc1104_keyboard() -> std::io::Result<evdev::Device> {
+    for entry in std::fs::read_dir("/dev/input")?.flatten() {
+        let Ok(device) = evdev::Device::open(entry.path()) else {
+            continue;
+        };
+        let id = device.input_id();
+        if id.vendor() != crate::device::VENDOR_ID || id.product() != crate::device::PRODUCT_ID {
+            continue;
+        }
+        let supports_triggers = device.supported_keys().is_some_and(|keys| {
+            keys.contains(evdev::KeyCode::KEY_F13) && keys.contains(evdev::KeyCode::KEY_F21)
+        });
+        if supports_triggers && device.set_nonblocking(true).is_ok() {
+            return Ok(device);
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::NotFound,
+        "no UC1104 node with F13-F21 support; add the user to the input group",
+    ))
+}
