@@ -1,10 +1,12 @@
+use crate::application::ActiveApplication;
 use crate::config::{Config, Direction};
-use crate::mapping::{Control, InputEvent, Mapper};
-use crate::output;
+use crate::mapping::{Control, Effect, InputEvent, Mapper};
+use crate::output::{self, Outcome};
 use crate::runtime::{RuntimeEvent, Shared};
 use anyhow::{Context, Result, bail};
 use enigo::{Enigo, Settings};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::mpsc::Sender;
 use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
@@ -19,6 +21,7 @@ pub struct InputShared {
     pub capture_ready: AtomicBool,
     pub backend: AtomicU8,
     pub config: RwLock<Config>,
+    pub application: RwLock<Option<ActiveApplication>>,
     pub mapper: std::sync::Mutex<Mapper>,
 }
 
@@ -31,6 +34,7 @@ impl InputShared {
             capture_ready: AtomicBool::new(false),
             backend: AtomicU8::new(BACKEND_STARTING),
             config: RwLock::new(config),
+            application: RwLock::new(None),
             mapper: std::sync::Mutex::new(Mapper::default()),
         }
     }
@@ -72,13 +76,31 @@ pub fn spawn(shared: Arc<Shared>) -> Result<()> {
 
 struct Dispatcher {
     shared: Arc<Shared>,
-    enigo: Enigo,
+    output: Sender<Effect>,
 }
 
 impl Dispatcher {
     fn new(shared: Arc<Shared>) -> Result<Self> {
-        let enigo = Enigo::new(&Settings::default()).context("cannot create OS input emitter")?;
-        Ok(Self { shared, enigo })
+        let mut enigo =
+            Enigo::new(&Settings::default()).context("cannot create OS input emitter")?;
+        let (output, receiver) = std::sync::mpsc::channel::<Effect>();
+        let worker_shared = shared.clone();
+        std::thread::Builder::new()
+            .name("hagibis-output".into())
+            .spawn(move || {
+                while let Ok(effect) = receiver.recv() {
+                    match output::execute(&mut enigo, &effect) {
+                        Ok(Outcome::Emitted) => {}
+                        Ok(Outcome::Skipped(reason)) => {
+                            worker_shared.send(RuntimeEvent::Log(format!("Skipped: {reason}")))
+                        }
+                        Err(error) => worker_shared
+                            .send(RuntimeEvent::Error(format!("output failed: {error:#}"))),
+                    }
+                }
+            })
+            .context("cannot start output worker")?;
+        Ok(Self { shared, output })
     }
 
     fn reset_mapper(&self) {
@@ -141,6 +163,7 @@ impl Dispatcher {
         } else {
             return;
         };
+        let application = crate::application::current();
         let mut mapper = self
             .shared
             .input
@@ -152,7 +175,7 @@ impl Dispatcher {
             .input
             .config
             .read()
-            .map(|config| mapper.handle(event, &config))
+            .map(|config| mapper.handle(event, config.mapping(application.as_ref())))
             .unwrap_or(None);
         drop(mapper);
         let Some(effect) = effect else {
@@ -164,9 +187,9 @@ impl Dispatcher {
             effect.repetitions,
             effect.action.label()
         )));
-        if let Err(error) = output::execute(&mut self.enigo, &effect) {
+        if self.output.send(effect).is_err() {
             self.shared
-                .send(RuntimeEvent::Error(format!("output failed: {error:#}")));
+                .send(RuntimeEvent::Error("output worker stopped".into()));
         }
     }
 }

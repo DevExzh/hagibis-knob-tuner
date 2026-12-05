@@ -30,9 +30,13 @@ enum Command {
         config: Option<std::path::PathBuf>,
     },
     CheckConfig,
+    CurrentApp,
     SelfCheck,
     Monitor,
     MonitorInput {
+        seconds: u64,
+    },
+    MonitorApps {
         seconds: u64,
     },
     SetKey {
@@ -106,7 +110,20 @@ fn main() -> Result<()> {
                 }
             }
         }
+        Command::CurrentApp => match hagibis::application::current() {
+            Some(application) => {
+                println!("process_id={}", application.process_id);
+                println!("name={}", application.name);
+                println!("executable={}", application.executable);
+                println!(
+                    "bundle_id={}",
+                    application.bundle_id.as_deref().unwrap_or("")
+                );
+            }
+            None => println!("No foreground application detected"),
+        },
         Command::MonitorInput { seconds } => monitor_input(&api, seconds)?,
+        Command::MonitorApps { seconds } => monitor_applications(seconds)?,
         Command::SetKey { zone, function } => {
             let controller = Controller::open(&api)?;
             let response = controller.query(Report::set_key(zone, function)?)?;
@@ -138,6 +155,10 @@ fn run_driver(config: Config) -> Result<()> {
             }
             Ok(RuntimeEvent::Action(action)) => print_line(&action)?,
             Ok(RuntimeEvent::Log(log)) => print_line(&log)?,
+            Ok(RuntimeEvent::Application(Some(application))) => {
+                print_line(&format!("foreground application: {}", application.name))?
+            }
+            Ok(RuntimeEvent::Application(None)) => {}
             Ok(RuntimeEvent::Error(error)) => eprintln!("{error}"),
             Ok(RuntimeEvent::RestoreFailed(error)) => {
                 eprintln!("{error}");
@@ -175,7 +196,7 @@ fn self_check() -> Result<()> {
     println!("protocol: captured encryption and decode vectors match");
 
     let mut config = Config::default();
-    config.rotation_rules.push(RotationRule {
+    config.bindings.rotation_rules.push(RotationRule {
         name: "key 1 fast clockwise".into(),
         direction: Some(Direction::Clockwise),
         held_keys: 1,
@@ -189,7 +210,7 @@ fn self_check() -> Result<()> {
     let now = Instant::now();
     anyhow::ensure!(
         mapper
-            .handle(InputEvent::Press(Control::Key(0)), &config)
+            .handle(InputEvent::Press(Control::Key(0)), config.mapping(None))
             .is_none()
     );
     let slow = mapper
@@ -199,7 +220,7 @@ fn self_check() -> Result<()> {
                 pressed_zone: false,
                 at: now,
             },
-            &config,
+            config.mapping(None),
         )
         .expect("base rotation action");
     anyhow::ensure!(matches!(slow.action, Action::VolumeUp) && slow.repetitions == 1);
@@ -210,11 +231,11 @@ fn self_check() -> Result<()> {
                 pressed_zone: false,
                 at: now + Duration::from_millis(40),
             },
-            &config,
+            config.mapping(None),
         )
         .expect("chord rotation action");
     anyhow::ensure!(matches!(fast.action, Action::Mute) && fast.repetitions == 3);
-    mapper.handle(InputEvent::Release(Control::Key(0)), &config);
+    mapper.handle(InputEvent::Release(Control::Key(0)), config.mapping(None));
     let accelerated = mapper
         .handle(
             InputEvent::Rotate {
@@ -222,11 +243,67 @@ fn self_check() -> Result<()> {
                 pressed_zone: false,
                 at: now + Duration::from_millis(80),
             },
-            &config,
+            config.mapping(None),
         )
         .expect("accelerated base action");
     anyhow::ensure!(matches!(accelerated.action, Action::VolumeUp) && accelerated.repetitions == 5);
     println!("mapping: held-key chord and slow/fast behavior match");
+
+    use hagibis::application::ActiveApplication;
+    use hagibis::config::{ApplicationProfile, TmuxDirection, TmuxOperation};
+    config.profiles.push(ApplicationProfile::ghostty_tmux());
+    let serialized = toml::to_string_pretty(&config)?;
+    let restored: Config = toml::from_str(&serialized)?;
+    restored.validate()?;
+    let ghostty = ActiveApplication {
+        process_id: 123,
+        name: "Ghostty".into(),
+        executable: "/Applications/Ghostty.app/Contents/MacOS/ghostty".into(),
+        bundle_id: Some("com.mitchellh.ghostty".into()),
+    };
+    let mapping = restored.mapping(Some(&ghostty));
+    anyhow::ensure!(mapping.profile_id == Some(0));
+    let routed = mapper
+        .handle(InputEvent::Press(Control::Key(0)), mapping)
+        .expect("application-specific action");
+    anyhow::ensure!(matches!(
+        routed.action,
+        Action::Tmux {
+            operation: TmuxOperation::SelectPane {
+                direction: TmuxDirection::Left
+            },
+            ..
+        }
+    ));
+    anyhow::ensure!(routed.reason.starts_with("Ghostty + tmux:"));
+    let other = ActiveApplication {
+        process_id: 456,
+        name: "TextEdit".into(),
+        executable: "/System/Applications/TextEdit.app/Contents/MacOS/TextEdit".into(),
+        bundle_id: Some("com.apple.TextEdit".into()),
+    };
+    anyhow::ensure!(restored.mapping(Some(&other)).profile_id.is_none());
+    println!("profiles: TOML round-trip, Ghostty routing, and global fallback match");
+    Ok(())
+}
+
+fn monitor_applications(seconds: u64) -> Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(seconds);
+    let mut previous = None;
+    while Instant::now() < deadline {
+        let current = hagibis::application::current();
+        if current != previous {
+            match &current {
+                Some(application) => print_line(&format!(
+                    "foreground application: {} (pid {}, {})",
+                    application.name, application.process_id, application.executable
+                ))?,
+                None => print_line("foreground application: unavailable")?,
+            }
+            previous = current;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
     Ok(())
 }
 

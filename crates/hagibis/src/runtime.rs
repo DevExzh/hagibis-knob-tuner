@@ -16,6 +16,7 @@ pub enum RuntimeEvent {
     Log(String),
     Error(String),
     RestoreFailed(String),
+    Application(Option<crate::application::ActiveApplication>),
 }
 
 pub struct Shared {
@@ -101,6 +102,7 @@ impl Driver {
             recovery_original: Mutex::new(None),
             recovery_pending: AtomicBool::new(false),
         });
+        crate::application::spawn(Arc::downgrade(&shared)).context("cannot start app monitor")?;
         input::spawn(shared.clone())?;
         Ok(Self {
             shared,

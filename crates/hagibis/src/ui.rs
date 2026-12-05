@@ -1,4 +1,8 @@
-use crate::config::{Action, Config, Direction, RotationRule, SpeedBand, config_path};
+use crate::application::ActiveApplication;
+use crate::config::{
+    Action, ApplicationProfile, Bindings, Config, Direction, RotationRule, SpeedBand,
+    TmuxDirection, TmuxOperation, config_path,
+};
 use crate::runtime::{Driver, RuntimeEvent};
 use anyhow::{Result, anyhow};
 use eframe::egui;
@@ -10,7 +14,7 @@ pub fn run(config: Config) -> Result<()> {
     let driver = Driver::new(config.clone(), events)?;
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([860.0, 900.0])
+            .with_inner_size([900.0, 940.0])
             .with_min_inner_size([700.0, 600.0]),
         ..Default::default()
     };
@@ -25,6 +29,8 @@ pub fn run(config: Config) -> Result<()> {
                 running: false,
                 logs: VecDeque::new(),
                 error: None,
+                selected_profile: None,
+                active_application: None,
             }))
         }),
     )
@@ -38,6 +44,8 @@ struct SettingsApp {
     running: bool,
     logs: VecDeque<String>,
     error: Option<String>,
+    selected_profile: Option<usize>,
+    active_application: Option<ActiveApplication>,
 }
 
 impl SettingsApp {
@@ -63,6 +71,7 @@ impl SettingsApp {
                     self.error = Some(error.clone());
                     self.push_log("Firmware restoration failed");
                 }
+                RuntimeEvent::Application(application) => self.active_application = application,
             }
         }
     }
@@ -104,6 +113,93 @@ impl SettingsApp {
             Err(error) => self.error = Some(format!("{error:#}")),
         }
     }
+
+    fn application_summary(&self, ui: &mut egui::Ui) {
+        if let Some(application) = &self.active_application {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Foreground application:");
+                ui.strong(&application.name);
+                if let Some(bundle_id) = &application.bundle_id {
+                    ui.small(bundle_id);
+                }
+                let profile = self
+                    .config
+                    .profile_for(Some(application))
+                    .map(|index| self.config.profiles[index].name.as_str())
+                    .unwrap_or("Global");
+                ui.label(format!("→ {profile}"));
+            });
+        } else if cfg!(target_os = "linux") {
+            ui.small("Foreground app unavailable. App profiles require X11/XWayland; native Wayland has no universal foreground-app API.");
+        } else {
+            ui.small("Detecting the foreground application…");
+        }
+    }
+
+    fn profile_selector(&mut self, ui: &mut egui::Ui) {
+        if self
+            .selected_profile
+            .is_some_and(|index| index >= self.config.profiles.len())
+        {
+            self.selected_profile = None;
+        }
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Editing:");
+            let selected_name = self
+                .selected_profile
+                .map(|index| self.config.profiles[index].name.clone())
+                .unwrap_or_else(|| "Global (all applications)".into());
+            egui::ComboBox::from_id_salt("profile-selector")
+                .selected_text(selected_name)
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.selected_profile, None, "Global");
+                    for (index, profile) in self.config.profiles.iter().enumerate() {
+                        ui.selectable_value(&mut self.selected_profile, Some(index), &profile.name);
+                    }
+                });
+            if ui.button("Add profile").clicked() {
+                let mut profile = ApplicationProfile::default();
+                if let Some(application) = &self.active_application {
+                    profile.name = format!("{} profile", application.name);
+                    profile.applications = vec![application_identifier(application)];
+                }
+                self.config.profiles.push(profile);
+                self.selected_profile = Some(self.config.profiles.len() - 1);
+            }
+            if ui.button("Ghostty + tmux preset").clicked() {
+                self.config
+                    .profiles
+                    .push(ApplicationProfile::ghostty_tmux());
+                self.selected_profile = Some(self.config.profiles.len() - 1);
+            }
+        });
+        if let Some(index) = self.selected_profile {
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(index > 0, egui::Button::new("Move up"))
+                    .clicked()
+                {
+                    self.config.profiles.swap(index, index - 1);
+                    self.selected_profile = Some(index - 1);
+                }
+                if ui
+                    .add_enabled(
+                        index + 1 < self.config.profiles.len(),
+                        egui::Button::new("Move down"),
+                    )
+                    .clicked()
+                {
+                    self.config.profiles.swap(index, index + 1);
+                    self.selected_profile = Some(index + 1);
+                }
+                if ui.button("Remove profile").clicked() {
+                    self.config.profiles.remove(index);
+                    self.selected_profile = None;
+                }
+            });
+        }
+        ui.small("Profiles are checked from top to bottom. Global bindings apply when none match.");
+    }
 }
 
 impl eframe::App for SettingsApp {
@@ -144,98 +240,27 @@ impl eframe::App for SettingsApp {
         });
         egui::CentralPanel::default().show(context, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
-                ui.heading("Keys and knob");
-                for (index, label) in ["Key 1", "Key 2", "Key 3", "Key 4"].iter().enumerate() {
-                    ui.group(|ui| {
-                        ui.label(*label);
-                        action_editor(ui, &mut self.config.keys[index], format!("key-{index}"));
-                    });
-                }
-                ui.group(|ui| {
-                    ui.label("Knob press");
-                    action_editor(ui, &mut self.config.knob_press, "knob-press");
-                });
+                self.application_summary(ui);
                 ui.separator();
-                ui.heading("Rotation");
-                ui.group(|ui| {
-                    ui.label("Clockwise");
-                    action_editor(ui, &mut self.config.clockwise, "clockwise");
-                });
-                ui.group(|ui| {
-                    ui.label("Counterclockwise");
-                    action_editor(ui, &mut self.config.counter_clockwise, "counter-clockwise");
-                });
-                ui.collapsing("Acceleration", |ui| {
-                    let acceleration = &mut self.config.acceleration;
-                    ui.horizontal(|ui| {
-                        ui.label("Fast when interval is at most");
-                        ui.add(egui::DragValue::new(&mut acceleration.fast_max_interval_ms).range(1..=1999).suffix(" ms"));
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("Medium when interval is at most");
-                        ui.add(egui::DragValue::new(&mut acceleration.medium_max_interval_ms).range(2..=2000).suffix(" ms"));
-                    });
-                    ui.horizontal(|ui| {
-                        ui.label("Repeats: slow");
-                        ui.add(egui::DragValue::new(&mut acceleration.slow_repeat).range(1..=64));
-                        ui.label("medium");
-                        ui.add(egui::DragValue::new(&mut acceleration.medium_repeat).range(1..=64));
-                        ui.label("fast");
-                        ui.add(egui::DragValue::new(&mut acceleration.fast_repeat).range(1..=64));
-                    });
-                    ui.small("A speed-specific rule below can emit a different action instead of only changing repeats.");
-                });
-                ui.separator();
-                ui.horizontal(|ui| {
-                    ui.heading("Chord and speed rules");
-                    if ui.button("Add rule").clicked() {
-                        self.config.rotation_rules.push(RotationRule::default());
-                    }
-                });
-                let mut remove = None;
-                for (index, rule) in self.config.rotation_rules.iter_mut().enumerate() {
-                    ui.group(|ui| {
-                        ui.horizontal(|ui| {
-                            ui.label("Name");
-                            ui.text_edit_singleline(&mut rule.name);
-                            if ui.button("Remove").clicked() {
-                                remove = Some(index);
-                            }
-                        });
-                        ui.horizontal(|ui| {
-                            direction_editor(ui, &mut rule.direction, index);
-                            speed_band_editor(ui, &mut rule.band, index);
-                        });
-                        ui.horizontal(|ui| {
-                            ui.label("Held keys");
-                            for key in 0..4 {
-                                let mask = 1 << key;
-                                let mut held = rule.held_keys & mask != 0;
-                                if ui.checkbox(&mut held, format!("Key {}", key + 1)).changed() {
-                                    if held {
-                                        rule.held_keys |= mask;
-                                    } else {
-                                        rule.held_keys &= !mask;
-                                    }
-                                }
-                            }
-                            ui.checkbox(&mut rule.knob_pressed, "Knob held");
-                        });
-                        action_editor(ui, &mut rule.action, format!("rule-action-{index}"));
-                        let mut override_repeat = rule.repeat.is_some();
-                        ui.horizontal(|ui| {
-                            ui.checkbox(&mut override_repeat, "Override acceleration repeat");
-                            if override_repeat {
-                                let repeat = rule.repeat.get_or_insert(1);
-                                ui.add(egui::DragValue::new(repeat).range(1..=64));
-                            } else {
-                                rule.repeat = None;
-                            }
-                        });
-                    });
+                self.profile_selector(ui);
+                if let Some(index) = self.selected_profile {
+                    let application = self.active_application.clone();
+                    profile_editor(
+                        ui,
+                        &mut self.config.profiles[index],
+                        application.as_ref(),
+                        index,
+                    );
                 }
-                if let Some(index) = remove {
-                    self.config.rotation_rules.remove(index);
+                ui.separator();
+                if let Some(index) = self.selected_profile {
+                    bindings_editor(
+                        ui,
+                        &mut self.config.profiles[index].bindings,
+                        format!("profile-{index}"),
+                    );
+                } else {
+                    bindings_editor(ui, &mut self.config.bindings, "global".into());
                 }
                 ui.separator();
                 ui.heading("LED (hardware controlled)");
@@ -248,8 +273,199 @@ impl eframe::App for SettingsApp {
     }
 }
 
-fn action_editor(ui: &mut egui::Ui, action: &mut Action, id: impl std::hash::Hash) {
+fn application_identifier(application: &ActiveApplication) -> String {
+    application.bundle_id.clone().unwrap_or_else(|| {
+        std::path::Path::new(&application.executable)
+            .file_stem()
+            .and_then(|name| name.to_str())
+            .unwrap_or(&application.name)
+            .to_owned()
+    })
+}
+
+fn profile_editor(
+    ui: &mut egui::Ui,
+    profile: &mut ApplicationProfile,
+    active_application: Option<&ActiveApplication>,
+    index: usize,
+) {
+    ui.group(|ui| {
+        ui.horizontal(|ui| {
+            ui.label("Profile name");
+            ui.text_edit_singleline(&mut profile.name);
+            ui.checkbox(&mut profile.enabled, "Enabled");
+        });
+        ui.label(
+            "Match application name, executable, or macOS bundle ID (exact, case-insensitive):",
+        );
+        let mut remove = None;
+        for (match_index, application) in profile.applications.iter_mut().enumerate() {
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(application)
+                        .id_salt(format!("profile-{index}-match-{match_index}"))
+                        .desired_width(330.0),
+                );
+                if ui.button("Remove").clicked() {
+                    remove = Some(match_index);
+                }
+            });
+        }
+        if let Some(index) = remove {
+            profile.applications.remove(index);
+        }
+        ui.horizontal(|ui| {
+            if ui.button("Add match").clicked() {
+                profile.applications.push(String::new());
+            }
+            if ui
+                .add_enabled(
+                    active_application.is_some(),
+                    egui::Button::new("Use foreground app"),
+                )
+                .clicked()
+                && let Some(application) = active_application
+            {
+                let identifier = application_identifier(application);
+                if !profile.applications.contains(&identifier) {
+                    profile.applications.push(identifier);
+                }
+            }
+        });
+    });
+}
+
+fn bindings_editor(ui: &mut egui::Ui, bindings: &mut Bindings, prefix: String) {
+    ui.heading("Keys and knob");
+    for (index, label) in [
+        "Key 1 (top-left)",
+        "Key 2 (bottom-left)",
+        "Key 3 (bottom-right)",
+        "Key 4 (top-right)",
+    ]
+    .iter()
+    .enumerate()
+    {
+        ui.group(|ui| {
+            ui.label(*label);
+            action_editor(
+                ui,
+                &mut bindings.keys[index],
+                format!("{prefix}-key-{index}"),
+            );
+        });
+    }
+    ui.group(|ui| {
+        ui.label("Knob press");
+        action_editor(ui, &mut bindings.knob_press, format!("{prefix}-knob-press"));
+    });
+    ui.separator();
+    ui.heading("Rotation");
+    ui.group(|ui| {
+        ui.label("Clockwise");
+        action_editor(ui, &mut bindings.clockwise, format!("{prefix}-clockwise"));
+    });
+    ui.group(|ui| {
+        ui.label("Counterclockwise");
+        action_editor(
+            ui,
+            &mut bindings.counter_clockwise,
+            format!("{prefix}-counter-clockwise"),
+        );
+    });
+    ui.collapsing("Acceleration", |ui| {
+        let acceleration = &mut bindings.acceleration;
+        ui.horizontal(|ui| {
+            ui.label("Fast when interval is at most");
+            ui.add(
+                egui::DragValue::new(&mut acceleration.fast_max_interval_ms)
+                    .range(1..=1999)
+                    .suffix(" ms"),
+            );
+        });
+        ui.horizontal(|ui| {
+            ui.label("Medium when interval is at most");
+            ui.add(
+                egui::DragValue::new(&mut acceleration.medium_max_interval_ms)
+                    .range(2..=2000)
+                    .suffix(" ms"),
+            );
+        });
+        ui.horizontal(|ui| {
+            ui.label("Repeats: slow");
+            ui.add(egui::DragValue::new(&mut acceleration.slow_repeat).range(1..=64));
+            ui.label("medium");
+            ui.add(egui::DragValue::new(&mut acceleration.medium_repeat).range(1..=64));
+            ui.label("fast");
+            ui.add(egui::DragValue::new(&mut acceleration.fast_repeat).range(1..=64));
+        });
+        ui.small("A speed-specific rule below can emit a different action instead of only changing repeats.");
+    });
+    ui.separator();
     ui.horizontal(|ui| {
+        ui.heading("Chord and speed rules");
+        if ui.button("Add rule").clicked() {
+            bindings.rotation_rules.push(RotationRule::default());
+        }
+    });
+    let mut remove = None;
+    for (index, rule) in bindings.rotation_rules.iter_mut().enumerate() {
+        ui.group(|ui| {
+            ui.horizontal(|ui| {
+                ui.label("Name");
+                ui.text_edit_singleline(&mut rule.name);
+                if ui.button("Remove").clicked() {
+                    remove = Some(index);
+                }
+            });
+            ui.horizontal(|ui| {
+                direction_editor(
+                    ui,
+                    &mut rule.direction,
+                    format!("{prefix}-direction-{index}"),
+                );
+                speed_band_editor(ui, &mut rule.band, format!("{prefix}-band-{index}"));
+            });
+            ui.horizontal(|ui| {
+                ui.label("Held keys");
+                for key in 0..4 {
+                    let mask = 1 << key;
+                    let mut held = rule.held_keys & mask != 0;
+                    if ui.checkbox(&mut held, format!("Key {}", key + 1)).changed() {
+                        if held {
+                            rule.held_keys |= mask;
+                        } else {
+                            rule.held_keys &= !mask;
+                        }
+                    }
+                }
+                ui.checkbox(&mut rule.knob_pressed, "Knob held");
+            });
+            action_editor(
+                ui,
+                &mut rule.action,
+                format!("{prefix}-rule-action-{index}"),
+            );
+            let mut override_repeat = rule.repeat.is_some();
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut override_repeat, "Override acceleration repeat");
+                if override_repeat {
+                    let repeat = rule.repeat.get_or_insert(1);
+                    ui.add(egui::DragValue::new(repeat).range(1..=64));
+                } else {
+                    rule.repeat = None;
+                }
+            });
+        });
+    }
+    if let Some(index) = remove {
+        bindings.rotation_rules.remove(index);
+    }
+}
+
+fn action_editor(ui: &mut egui::Ui, action: &mut Action, id: impl Into<String>) {
+    let id = id.into();
+    ui.horizontal_wrapped(|ui| {
         egui::ComboBox::from_id_salt(&id)
             .selected_text(action.label())
             .show_ui(ui, |ui| {
@@ -267,6 +483,13 @@ fn action_editor(ui: &mut egui::Ui, action: &mut Action, id: impl std::hash::Has
                         Action::Scroll {
                             horizontal: 0,
                             vertical: 1,
+                        },
+                    ),
+                    (
+                        "tmux command",
+                        Action::Tmux {
+                            operation: TmuxOperation::NextWindow,
+                            fallback: None,
                         },
                     ),
                 ] {
@@ -309,13 +532,73 @@ fn action_editor(ui: &mut egui::Ui, action: &mut Action, id: impl std::hash::Has
                 ui.label("Vertical");
                 ui.add(egui::DragValue::new(vertical).range(-120..=120));
             }
+            Action::Tmux {
+                operation,
+                fallback,
+            } => {
+                egui::ComboBox::from_id_salt(format!("{id}-operation"))
+                    .selected_text(match operation {
+                        TmuxOperation::SelectPane { direction } => match direction {
+                            TmuxDirection::Left => "Select left pane",
+                            TmuxDirection::Down => "Select pane below",
+                            TmuxDirection::Right => "Select right pane",
+                            TmuxDirection::Up => "Select pane above",
+                        },
+                        TmuxOperation::NextWindow => "Next window",
+                        TmuxOperation::PreviousWindow => "Previous window",
+                        TmuxOperation::LastWindow => "Last active window",
+                    })
+                    .show_ui(ui, |ui| {
+                        for (label, value) in [
+                            (
+                                "Select left pane",
+                                TmuxOperation::SelectPane {
+                                    direction: TmuxDirection::Left,
+                                },
+                            ),
+                            (
+                                "Select pane below",
+                                TmuxOperation::SelectPane {
+                                    direction: TmuxDirection::Down,
+                                },
+                            ),
+                            (
+                                "Select right pane",
+                                TmuxOperation::SelectPane {
+                                    direction: TmuxDirection::Right,
+                                },
+                            ),
+                            (
+                                "Select pane above",
+                                TmuxOperation::SelectPane {
+                                    direction: TmuxDirection::Up,
+                                },
+                            ),
+                            ("Next window", TmuxOperation::NextWindow),
+                            ("Previous window", TmuxOperation::PreviousWindow),
+                            ("Last active window", TmuxOperation::LastWindow),
+                        ] {
+                            ui.selectable_value(operation, value, label);
+                        }
+                    });
+                let mut has_fallback = fallback.is_some();
+                if ui
+                    .checkbox(&mut has_fallback, "Fallback without tmux")
+                    .changed()
+                {
+                    *fallback = has_fallback.then(|| Box::new(Action::None));
+                }
+                if let Some(fallback) = fallback {
+                    action_editor(ui, fallback.as_mut(), format!("{id}-fallback"));
+                }
+            }
             _ => {}
         }
     });
 }
 
-fn direction_editor(ui: &mut egui::Ui, direction: &mut Option<Direction>, index: usize) {
-    egui::ComboBox::from_id_salt(format!("rule-direction-{index}"))
+fn direction_editor(ui: &mut egui::Ui, direction: &mut Option<Direction>, id: String) {
+    egui::ComboBox::from_id_salt(id)
         .selected_text(match direction {
             None => "Both directions",
             Some(Direction::Clockwise) => "Clockwise",
@@ -332,8 +615,8 @@ fn direction_editor(ui: &mut egui::Ui, direction: &mut Option<Direction>, index:
         });
 }
 
-fn speed_band_editor(ui: &mut egui::Ui, band: &mut SpeedBand, index: usize) {
-    egui::ComboBox::from_id_salt(format!("rule-band-{index}"))
+fn speed_band_editor(ui: &mut egui::Ui, band: &mut SpeedBand, id: String) {
+    egui::ComboBox::from_id_salt(id)
         .selected_text(match band {
             SpeedBand::Any => "Any speed",
             SpeedBand::Slow => "Slow",

@@ -13,9 +13,9 @@ esac
 
 mode=${1:-all}
 case "$mode" in
-    all | two-key | pressed-knob | led | storage) ;;
+    all | two-key | pressed-knob | led | storage | app-profiles | app-fallback) ;;
     *)
-        printf 'Usage: %s [all|two-key|pressed-knob|led|storage]\n' "$0" >&2
+        printf 'Usage: %s [all|two-key|pressed-knob|led|storage|app-profiles|app-fallback]\n' "$0" >&2
         exit 2
         ;;
 esac
@@ -39,6 +39,9 @@ unverified=0
 led_changes=0
 results=''
 aborted=false
+tmux_session=''
+left_pane=''
+right_pane=''
 
 record() {
     results+="$1: $2"$'\n'
@@ -184,6 +187,7 @@ check_action() {
     local instruction=$2
     local expected=$3
     local zone=${4:-}
+    local question=${5:-Does this match what you did?}
     local offset reply
     while true; do
         offset=$(wc -l < "$driver_log")
@@ -202,7 +206,7 @@ check_action() {
         esac
         if log_contains "$expected" "$offset" && { [[ -z "$zone" ]] || log_contains "zone $zone pressed" "$offset"; }; then
             printf 'Driver detected: %s (zone %s).\n' "$expected" "${zone:-?}"
-            read_reply 'Does this match what you did? [Y/n/r=repeat/s=skip/q=quit] '
+            read_reply "$question [Y/n/r=repeat/s=skip/q=quit] "
             case "$reply" in
                 '' | y | Y) record PASS "$name"; return 0 ;;
                 n | N) record FAIL "$name (wrong control or behavior)"; return 0 ;;
@@ -298,6 +302,84 @@ check_storage() {
     fi
 }
 
+setup_tmux() {
+    local i
+    if ! command -v tmux >/dev/null 2>&1; then
+        printf 'tmux is required for the app-profile test.\n' >&2
+        return 1
+    fi
+    tmux_session="hagibis-knob-check-$$"
+    tmux new-session -d -s "$tmux_session" -n one
+    for ((i = 0; i < 100; i += 1)); do
+        if left_pane=$(tmux display-message -p -t "$tmux_session:one" '#{pane_id}' 2>/dev/null); then
+            break
+        fi
+        sleep 0.05
+    done
+    if [[ -z "$left_pane" ]]; then
+        printf 'The tmux practice session did not become ready.\n' >&2
+        return 1
+    fi
+    right_pane=$(tmux split-window -h -P -F '#{pane_id}' -t "$left_pane")
+    tmux new-window -d -t "$tmux_session:" -n two
+    tmux new-window -d -t "$tmux_session:" -n three
+    tmux select-window -t "$tmux_session:one"
+    tmux select-pane -t "$right_pane"
+    printf '\nCreated an isolated tmux session named %s.\n' "$tmux_session"
+    printf 'It has windows one/two/three and two side-by-side panes in window one.\n'
+    printf 'Open a separate Ghostty window or tab and run:\n\n'
+    printf '  tmux attach-session -t %s\n\n' "$tmux_session"
+    read_reply 'Attach it, return to this script, then press Return [q=quit]: '
+    if [[ "$reply" == q || "$reply" == Q ]]; then
+        aborted=true
+        return 1
+    fi
+}
+
+check_app_profiles() {
+    tmux select-window -t "$tmux_session:one"
+    tmux select-pane -t "$right_pane"
+    check_action 'Ghostty profile: left pane' \
+        'In the attached tmux window, press the top-left hub key, then return to this script.' \
+        'Ghostty + tmux: key 1 ×1: tmux: left pane' 1 \
+        'Did tmux select the pane to the left without a prefix?' || true
+    if ! "$aborted"; then
+        check_action 'Ghostty profile: right pane' \
+            'In the attached tmux window, press the bottom-right hub key, then return to this script.' \
+            'Ghostty + tmux: key 3 ×1: tmux: right pane' 3 \
+            'Did tmux select the pane to the right without a prefix?' || true
+    fi
+    if ! "$aborted"; then
+        tmux select-window -t "$tmux_session:one"
+        check_action 'Ghostty profile: next window' \
+            'Wait two seconds. In tmux window one, rotate clockwise one detent, then return here.' \
+            'Ghostty + tmux: slow rotation ×1: tmux: next window' 6 \
+            'Did tmux switch to window two without a prefix?' || true
+    fi
+    if ! "$aborted"; then
+        tmux select-window -t "$tmux_session:two"
+        check_action 'Ghostty profile: previous window' \
+            'Wait two seconds. In tmux window two, rotate counterclockwise one detent, then return here.' \
+            'Ghostty + tmux: slow rotation ×1: tmux: previous window' 5 \
+            'Did tmux switch back to window one without a prefix?' || true
+    fi
+    if ! "$aborted"; then
+        tmux select-window -t "$tmux_session:one"
+        tmux select-window -t "$tmux_session:two"
+        tmux select-window -t "$tmux_session:one"
+        check_action 'Ghostty profile: last window' \
+            'In the attached tmux window, press and release the knob, then return here.' \
+            'Ghostty + tmux: knob press ×1: tmux: last window' 0 \
+            'Did tmux switch to the previously active window without a prefix?' || true
+    fi
+    if ! "$aborted"; then
+        check_action 'Non-Ghostty global fallback' \
+            'Switch to TextEdit or another non-Ghostty app. Press the top-right hub key there, then return here.' \
+            'key 4 ×1: Scroll (0, 0)' 4 \
+            'Was a non-Ghostty app active, with only the harmless global action logged?' || true
+    fi
+}
+
 cleanup() {
     local status=$?
     trap - EXIT INT TERM HUP
@@ -307,6 +389,9 @@ cleanup() {
     fi
     if [[ -f "$original" ]] && ! verify_restoration; then
         status=1
+    fi
+    if [[ -n "$tmux_session" ]]; then
+        tmux kill-session -t "$tmux_session" 2>/dev/null || true
     fi
     printf '\n===== Hardware check summary =====\n'
     printf '%s' "$results"
@@ -384,9 +469,43 @@ action = { Scroll = { horizontal = 0, vertical = 0 } }
 repeat = 1
 EOF
 
+if [[ "$mode" == app-profiles || "$mode" == app-fallback ]]; then
+    cat >> "$config" <<'EOF'
+
+[[profiles]]
+name = "Ghostty + tmux"
+enabled = true
+applications = ["com.mitchellh.ghostty", "Ghostty", "ghostty"]
+keys = [
+    { Tmux = { operation = { SelectPane = { direction = "Left" } } } },
+    { Tmux = { operation = { SelectPane = { direction = "Down" } } } },
+    { Tmux = { operation = { SelectPane = { direction = "Right" } } } },
+    { Tmux = { operation = { SelectPane = { direction = "Up" } } } },
+]
+knob_press = { Tmux = { operation = "LastWindow" } }
+clockwise = { Tmux = { operation = "NextWindow" } }
+counter_clockwise = { Tmux = { operation = "PreviousWindow" } }
+
+[profiles.acceleration]
+medium_max_interval_ms = 180
+fast_max_interval_ms = 70
+slow_repeat = 1
+medium_repeat = 1
+fast_repeat = 1
+EOF
+fi
+
 printf '\nThis test changes device assignments temporarily, but not your saved settings.\n'
-printf 'All test actions are zero-distance scrolls: logs appear without changing volume or typing.\n'
-printf 'Identify the keys clockwise from the top-left. Operate only the hub during input steps.\n'
+if [[ "$mode" == app-profiles ]]; then
+    printf 'Ghostty actions control only the isolated tmux session; other apps use harmless test actions.\n'
+    printf 'You will switch between the test tmux window, another app, and this script.\n'
+elif [[ "$mode" == app-fallback ]]; then
+    printf 'The non-Ghostty action is a zero-distance scroll: no visible effect is expected.\n'
+    printf 'The test verifies the foreground app and global binding in the driver log.\n'
+else
+    printf 'All test actions are zero-distance scrolls: logs appear without changing volume or typing.\n'
+    printf 'Identify the keys clockwise from the top-left. Operate only the hub during input steps.\n'
+fi
 printf 'The script restores key assignments on exit. LED checks use hardware gestures.\n'
 printf 'Connect the hub, then press Return to begin [q=quit]: '
 IFS= read -r begin || begin=q
@@ -405,6 +524,15 @@ while IFS= read -r entry; do
     fi
 done < "$original"
 printf 'Saved all nine original assignments.\n'
+
+if [[ "$mode" == app-profiles ]] && ! setup_tmux; then
+    if "$aborted"; then
+        record UNVERIFIED 'tmux practice session setup (aborted)'
+    else
+        record FAIL 'tmux practice session setup'
+    fi
+    exit 1
+fi
 
 if [[ "$mode" == storage ]]; then
     check_storage
@@ -430,6 +558,15 @@ if start_driver; then
     if [[ "$mode" == all || "$mode" == pressed-knob ]] && ! "$aborted"; then
         check_action 'Pressed knob + clockwise' 'Hold the knob down, rotate clockwise one detent, then release the knob.' 'pressed knob + clockwise ×3: Scroll (0, 0)' 8 || true
         if ! "$aborted"; then check_action 'Pressed knob + counterclockwise' 'Hold the knob down, rotate counterclockwise one detent, then release the knob.' 'pressed knob + counterclockwise ×1: Scroll (0, 0)' 7 || true; fi
+    fi
+    if [[ "$mode" == app-profiles ]] && ! "$aborted"; then
+        check_app_profiles
+    fi
+    if [[ "$mode" == app-fallback ]] && ! "$aborted"; then
+        check_action 'Non-Ghostty global fallback' \
+            'Switch to TextEdit or another non-Ghostty app. Wait one second, press the top-right hub key there, then return here.' \
+            'key 4 ×1: Scroll (0, 0)' 4 \
+            'Was a non-Ghostty app active, with the harmless global action logged instead of tmux?' || true
     fi
     if ! stop_driver; then
         record FAIL 'Clean driver shutdown'

@@ -1,3 +1,4 @@
+use crate::application::ActiveApplication;
 use anyhow::{Context, Result, bail, ensure};
 use atomicwrites::{AllowOverwrite, AtomicFile};
 use directories::ProjectDirs;
@@ -10,24 +11,17 @@ use std::path::PathBuf;
 #[serde(default)]
 pub struct Config {
     pub format_version: u32,
-    pub keys: [Action; 4],
-    pub knob_press: Action,
-    pub clockwise: Action,
-    pub counter_clockwise: Action,
-    pub rotation_rules: Vec<RotationRule>,
-    pub acceleration: Acceleration,
+    #[serde(flatten)]
+    pub bindings: Bindings,
+    pub profiles: Vec<ApplicationProfile>,
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
             format_version: 1,
-            keys: std::array::from_fn(|_| Action::None),
-            knob_press: Action::PlayPause,
-            clockwise: Action::VolumeUp,
-            counter_clockwise: Action::VolumeDown,
-            rotation_rules: Vec::new(),
-            acceleration: Acceleration::default(),
+            bindings: Bindings::default(),
+            profiles: Vec::new(),
         }
     }
 }
@@ -65,6 +59,75 @@ impl Config {
 
     pub fn validate(&self) -> Result<()> {
         ensure!(self.format_version == 1, "unsupported settings version");
+        self.bindings.validate()?;
+        for profile in &self.profiles {
+            profile.validate()?;
+        }
+        Ok(())
+    }
+
+    pub fn mapping(&self, application: Option<&ActiveApplication>) -> ActiveMapping<'_> {
+        if let Some(application) = application
+            && let Some((index, profile)) = self
+                .profiles
+                .iter()
+                .enumerate()
+                .find(|(_, profile)| profile.enabled && profile.matches(application))
+        {
+            return ActiveMapping {
+                bindings: &profile.bindings,
+                profile_id: Some(index),
+                profile_name: Some(&profile.name),
+            };
+        }
+        ActiveMapping {
+            bindings: &self.bindings,
+            profile_id: None,
+            profile_name: None,
+        }
+    }
+
+    pub fn profile_for(&self, application: Option<&ActiveApplication>) -> Option<usize> {
+        let application = application?;
+        self.profiles
+            .iter()
+            .position(|profile| profile.enabled && profile.matches(application))
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ActiveMapping<'a> {
+    pub bindings: &'a Bindings,
+    pub profile_id: Option<usize>,
+    pub profile_name: Option<&'a str>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Bindings {
+    pub keys: [Action; 4],
+    pub knob_press: Action,
+    pub clockwise: Action,
+    pub counter_clockwise: Action,
+    pub rotation_rules: Vec<RotationRule>,
+    pub acceleration: Acceleration,
+}
+
+impl Default for Bindings {
+    fn default() -> Self {
+        Self {
+            keys: std::array::from_fn(|_| Action::None),
+            knob_press: Action::PlayPause,
+            clockwise: Action::VolumeUp,
+            counter_clockwise: Action::VolumeDown,
+            rotation_rules: Vec::new(),
+            acceleration: Acceleration::default(),
+        }
+    }
+}
+
+impl Bindings {
+    pub fn validate(&self) -> Result<()> {
         for action in
             self.keys
                 .iter()
@@ -83,6 +146,119 @@ impl Config {
         }
         Ok(())
     }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ApplicationProfile {
+    pub name: String,
+    pub enabled: bool,
+    pub applications: Vec<String>,
+    #[serde(flatten)]
+    pub bindings: Bindings,
+}
+
+impl Default for ApplicationProfile {
+    fn default() -> Self {
+        Self {
+            name: "New application".into(),
+            enabled: true,
+            applications: vec!["Application name".into()],
+            bindings: Bindings::default(),
+        }
+    }
+}
+
+impl ApplicationProfile {
+    pub fn ghostty_tmux() -> Self {
+        let pane = |direction| Action::Tmux {
+            operation: TmuxOperation::SelectPane { direction },
+            fallback: None,
+        };
+        Self {
+            name: "Ghostty + tmux".into(),
+            enabled: true,
+            applications: vec![
+                "com.mitchellh.ghostty".into(),
+                "Ghostty".into(),
+                "ghostty".into(),
+            ],
+            bindings: Bindings {
+                keys: [
+                    pane(TmuxDirection::Left),
+                    pane(TmuxDirection::Down),
+                    pane(TmuxDirection::Right),
+                    pane(TmuxDirection::Up),
+                ],
+                knob_press: Action::Tmux {
+                    operation: TmuxOperation::LastWindow,
+                    fallback: None,
+                },
+                clockwise: Action::Tmux {
+                    operation: TmuxOperation::NextWindow,
+                    fallback: None,
+                },
+                counter_clockwise: Action::Tmux {
+                    operation: TmuxOperation::PreviousWindow,
+                    fallback: None,
+                },
+                rotation_rules: Vec::new(),
+                acceleration: Acceleration {
+                    slow_repeat: 1,
+                    medium_repeat: 1,
+                    fast_repeat: 1,
+                    ..Acceleration::default()
+                },
+            },
+        }
+    }
+
+    pub fn matches(&self, application: &ActiveApplication) -> bool {
+        let mut identifiers = vec![
+            normalize(&application.name),
+            normalize(&application.executable),
+        ];
+        if let Some(bundle_id) = &application.bundle_id {
+            identifiers.push(normalize(bundle_id));
+        }
+        let path = std::path::Path::new(&application.executable);
+        if let Some(name) = path.file_name().and_then(|name| name.to_str()) {
+            identifiers.push(normalize(name));
+        }
+        if let Some(stem) = path.file_stem().and_then(|stem| stem.to_str()) {
+            identifiers.push(normalize(stem));
+        }
+        self.applications.iter().any(|wanted| {
+            let wanted = normalize(wanted);
+            identifiers.iter().any(|identifier| {
+                identifier == &wanted
+                    || identifier
+                        .strip_suffix(".exe")
+                        .is_some_and(|identifier| identifier == wanted)
+            })
+        })
+    }
+
+    fn validate(&self) -> Result<()> {
+        ensure!(!self.name.trim().is_empty(), "profile name cannot be empty");
+        ensure!(
+            !self.applications.is_empty(),
+            "profile '{}' needs at least one application match",
+            self.name
+        );
+        for application in &self.applications {
+            ensure!(
+                !application.trim().is_empty(),
+                "profile '{}' has an empty application match",
+                self.name
+            );
+        }
+        self.bindings.validate()
+    }
+}
+
+fn normalize(value: &str) -> String {
+    value.trim().to_lowercase()
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -202,6 +378,31 @@ pub enum Action {
         horizontal: i32,
         vertical: i32,
     },
+    Tmux {
+        operation: TmuxOperation,
+        #[serde(default)]
+        fallback: Option<Box<Action>>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub enum TmuxOperation {
+    SelectPane {
+        direction: TmuxDirection,
+    },
+    #[default]
+    NextWindow,
+    PreviousWindow,
+    LastWindow,
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub enum TmuxDirection {
+    #[default]
+    Left,
+    Down,
+    Right,
+    Up,
 }
 
 impl Action {
@@ -223,6 +424,12 @@ impl Action {
             } => {
                 if !(-120..=120).contains(horizontal) || !(-120..=120).contains(vertical) {
                     bail!("scroll distance must be between -120 and 120");
+                }
+                Ok(())
+            }
+            Self::Tmux { fallback, .. } => {
+                if let Some(fallback) = fallback {
+                    fallback.validate()?;
                 }
                 Ok(())
             }
@@ -283,6 +490,20 @@ impl Action {
                 horizontal,
                 vertical,
             } => format!("Scroll ({horizontal}, {vertical})"),
+            Self::Tmux { operation, .. } => match operation {
+                TmuxOperation::SelectPane { direction } => format!(
+                    "tmux: {} pane",
+                    match direction {
+                        TmuxDirection::Left => "left",
+                        TmuxDirection::Down => "down",
+                        TmuxDirection::Right => "right",
+                        TmuxDirection::Up => "up",
+                    }
+                ),
+                TmuxOperation::NextWindow => "tmux: next window".into(),
+                TmuxOperation::PreviousWindow => "tmux: previous window".into(),
+                TmuxOperation::LastWindow => "tmux: last window".into(),
+            },
         }
     }
 }

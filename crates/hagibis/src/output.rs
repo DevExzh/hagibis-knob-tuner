@@ -1,14 +1,34 @@
-use crate::config::Action;
+use crate::config::{Action, TmuxDirection, TmuxOperation};
 use crate::mapping::Effect;
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, bail, ensure};
 use enigo::{Axis, Direction as ClickDirection, Enigo, Key, Keyboard, Mouse};
+use std::path::PathBuf;
+use std::process::Command;
 
-pub fn execute(enigo: &mut Enigo, effect: &Effect) -> Result<()> {
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Outcome {
+    Emitted,
+    Skipped(String),
+}
+
+pub fn execute(enigo: &mut Enigo, effect: &Effect) -> Result<Outcome> {
+    let mut emitted = false;
+    let mut skipped = None;
     for _ in 0..effect.repetitions {
-        execute_once(enigo, &effect.action)
-            .with_context(|| format!("cannot emit {}", effect.action.label()))?;
+        match execute_once(enigo, &effect.action)
+            .with_context(|| format!("cannot emit {}", effect.action.label()))?
+        {
+            Outcome::Emitted => emitted = true,
+            Outcome::Skipped(reason) => skipped = Some(reason),
+        }
     }
-    Ok(())
+    if emitted {
+        Ok(Outcome::Emitted)
+    } else {
+        Ok(Outcome::Skipped(
+            skipped.unwrap_or_else(|| "action is disabled".into()),
+        ))
+    }
 }
 
 pub fn validate_key(name: &str) -> Result<()> {
@@ -18,9 +38,9 @@ pub fn validate_key(name: &str) -> Result<()> {
     Ok(())
 }
 
-fn execute_once(enigo: &mut Enigo, action: &Action) -> Result<()> {
+fn execute_once(enigo: &mut Enigo, action: &Action) -> Result<Outcome> {
     match action {
-        Action::None => Ok(()),
+        Action::None => Ok(Outcome::Skipped("action is disabled".into())),
         Action::Keystroke {
             key,
             control,
@@ -54,14 +74,32 @@ fn execute_once(enigo: &mut Enigo, action: &Action) -> Result<()> {
                     first_error = Some(error.into());
                 }
             }
-            first_error.map_or(Ok(()), Err)
+            first_error.map_or(Ok(Outcome::Emitted), Err)
         }
-        Action::VolumeUp => Ok(enigo.key(Key::VolumeUp, ClickDirection::Click)?),
-        Action::VolumeDown => Ok(enigo.key(Key::VolumeDown, ClickDirection::Click)?),
-        Action::Mute => Ok(enigo.key(Key::VolumeMute, ClickDirection::Click)?),
-        Action::PlayPause => Ok(enigo.key(Key::MediaPlayPause, ClickDirection::Click)?),
-        Action::NextTrack => Ok(enigo.key(Key::MediaNextTrack, ClickDirection::Click)?),
-        Action::PreviousTrack => Ok(enigo.key(Key::MediaPrevTrack, ClickDirection::Click)?),
+        Action::VolumeUp => {
+            enigo.key(Key::VolumeUp, ClickDirection::Click)?;
+            Ok(Outcome::Emitted)
+        }
+        Action::VolumeDown => {
+            enigo.key(Key::VolumeDown, ClickDirection::Click)?;
+            Ok(Outcome::Emitted)
+        }
+        Action::Mute => {
+            enigo.key(Key::VolumeMute, ClickDirection::Click)?;
+            Ok(Outcome::Emitted)
+        }
+        Action::PlayPause => {
+            enigo.key(Key::MediaPlayPause, ClickDirection::Click)?;
+            Ok(Outcome::Emitted)
+        }
+        Action::NextTrack => {
+            enigo.key(Key::MediaNextTrack, ClickDirection::Click)?;
+            Ok(Outcome::Emitted)
+        }
+        Action::PreviousTrack => {
+            enigo.key(Key::MediaPrevTrack, ClickDirection::Click)?;
+            Ok(Outcome::Emitted)
+        }
         Action::Scroll {
             horizontal,
             vertical,
@@ -72,9 +110,123 @@ fn execute_once(enigo: &mut Enigo, action: &Action) -> Result<()> {
             if *vertical != 0 {
                 enigo.scroll(*vertical, Axis::Vertical)?;
             }
-            Ok(())
+            Ok(Outcome::Emitted)
+        }
+        Action::Tmux {
+            operation,
+            fallback,
+        } => match execute_tmux(*operation)? {
+            TmuxOutcome::Executed => Ok(Outcome::Emitted),
+            TmuxOutcome::Unavailable(reason) => match fallback {
+                Some(fallback) => execute_once(enigo, fallback),
+                None => Ok(Outcome::Skipped(reason)),
+            },
+        },
+    }
+}
+
+enum TmuxOutcome {
+    Executed,
+    Unavailable(String),
+}
+
+fn execute_tmux(operation: TmuxOperation) -> Result<TmuxOutcome> {
+    let program = tmux_program();
+    let clients = match Command::new(&program)
+        .args([
+            "list-clients",
+            "-F",
+            "#{client_activity}\t#{client_name}\t#{session_id}",
+        ])
+        .output()
+    {
+        Ok(output) => output,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(TmuxOutcome::Unavailable(
+                "tmux is not installed or is not on PATH".into(),
+            ));
+        }
+        Err(error) => return Err(error).context("cannot run tmux list-clients"),
+    };
+    if !clients.status.success() {
+        return Ok(TmuxOutcome::Unavailable(
+            "no attached tmux client is available".into(),
+        ));
+    }
+    let clients = String::from_utf8_lossy(&clients.stdout);
+    let client = clients
+        .lines()
+        .filter_map(|line| {
+            let mut fields = line.splitn(3, '\t');
+            let activity = fields.next()?.parse::<u64>().ok()?;
+            let name = fields.next()?.to_owned();
+            let session = fields.next()?.to_owned();
+            if name.is_empty() || session.is_empty() {
+                return None;
+            }
+            Some((activity, name, session))
+        })
+        .max_by_key(|(activity, _, _)| *activity);
+    let Some((_, client, session)) = client else {
+        return Ok(TmuxOutcome::Unavailable(
+            "no attached tmux client is available".into(),
+        ));
+    };
+    let mut command = Command::new(&program);
+    match operation {
+        TmuxOperation::SelectPane { direction } => {
+            command
+                .args(["select-pane", "-t", &client])
+                .arg(match direction {
+                    TmuxDirection::Left => "-L",
+                    TmuxDirection::Down => "-D",
+                    TmuxDirection::Right => "-R",
+                    TmuxDirection::Up => "-U",
+                });
+        }
+        TmuxOperation::NextWindow => {
+            command.args(["next-window", "-t", &session]);
+        }
+        TmuxOperation::PreviousWindow => {
+            command.args(["previous-window", "-t", &session]);
+        }
+        TmuxOperation::LastWindow => {
+            command.args(["last-window", "-t", &session]);
         }
     }
+    let description = format!("tmux {}", operation_name(operation));
+    let output = command
+        .output()
+        .with_context(|| format!("cannot run {description}"))?;
+    ensure!(
+        output.status.success(),
+        "{description} failed: {}",
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    Ok(TmuxOutcome::Executed)
+}
+
+fn operation_name(operation: TmuxOperation) -> &'static str {
+    match operation {
+        TmuxOperation::SelectPane { .. } => "select-pane",
+        TmuxOperation::NextWindow => "next-window",
+        TmuxOperation::PreviousWindow => "previous-window",
+        TmuxOperation::LastWindow => "last-window",
+    }
+}
+
+fn tmux_program() -> PathBuf {
+    for path in [
+        "/opt/homebrew/bin/tmux",
+        "/usr/local/bin/tmux",
+        "/usr/bin/tmux",
+    ] {
+        let path = PathBuf::from(path);
+        if path.is_file() {
+            return path;
+        }
+    }
+    PathBuf::from("tmux")
 }
 
 fn key_from_name(name: &str) -> Option<Key> {

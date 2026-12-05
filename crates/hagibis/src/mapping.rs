@@ -1,4 +1,4 @@
-use crate::config::{Action, Config, Direction, SpeedBand};
+use crate::config::{Action, ActiveMapping, Bindings, Direction, SpeedBand};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -30,10 +30,23 @@ pub struct Mapper {
     held_keys: u8,
     knob_pressed: bool,
     last_rotation: Option<Instant>,
+    profile_id: Option<usize>,
 }
 
 impl Mapper {
-    pub fn handle(&mut self, event: InputEvent, config: &Config) -> Option<Effect> {
+    pub fn handle(&mut self, event: InputEvent, mapping: ActiveMapping<'_>) -> Option<Effect> {
+        if self.profile_id != mapping.profile_id {
+            self.reset();
+            self.profile_id = mapping.profile_id;
+        }
+        let mut effect = self.handle_event(event, mapping.bindings)?;
+        if let Some(profile) = mapping.profile_name {
+            effect.reason = format!("{profile}: {}", effect.reason);
+        }
+        Some(effect)
+    }
+
+    fn handle_event(&mut self, event: InputEvent, config: &Bindings) -> Option<Effect> {
         match event {
             InputEvent::Press(control) => {
                 if !self.press_control(control) {
@@ -133,7 +146,7 @@ impl Mapper {
         }
     }
 
-    fn band(&self, at: Instant, config: &Config) -> SpeedBand {
+    fn band(&self, at: Instant, config: &Bindings) -> SpeedBand {
         let Some(last) = self.last_rotation else {
             return SpeedBand::Slow;
         };
