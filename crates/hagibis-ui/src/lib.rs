@@ -76,10 +76,10 @@ pub fn run(mut config: Config) -> Result<()> {
         .unwrap_or_else(Language::system);
     config.language = Some(language.code().into());
     let (events, receiver) = std::sync::mpsc::channel();
-    let driver = Driver::new(config.clone(), events)?;
     let devices = HidApi::new()
         .map(|api| connected_devices(&api))
         .unwrap_or_default();
+    let driver = Driver::new(config.clone(), events)?;
     let led_effect = driver.read_led_effect().ok();
     let viewport = egui::ViewportBuilder::default()
         .with_inner_size([900.0, 940.0])

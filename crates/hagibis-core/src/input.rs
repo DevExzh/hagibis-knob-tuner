@@ -68,9 +68,6 @@ pub fn spawn(shared: Arc<Shared>) -> Result<()> {
         }
         std::thread::sleep(Duration::from_millis(10));
     }
-    if shared.input.backend.load(Ordering::Acquire) == BACKEND_FAILED {
-        bail!(shared.backend_error());
-    }
     Ok(())
 }
 
